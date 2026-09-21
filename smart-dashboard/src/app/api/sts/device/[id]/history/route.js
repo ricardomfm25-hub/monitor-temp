@@ -1,4 +1,8 @@
 import { createClient } from "@/utils/supabase/server";
+import {
+  buildCoreHistoryRows,
+  mergeCoreAndLegacyHistory,
+} from "./history-core.mjs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -111,44 +115,44 @@ async function fetchHistoryRows(supabase, deviceId, request) {
 async function fetchNormalizedAmbientHistory(supabase, deviceId, request) {
   const limit = parseLimit(request);
   const hours = parseHours(request);
-  let query = supabase
-    .from("sensor_readings_context")
-    .select("recorded_at,sensor_key,value_numeric,quality")
-    .eq("device_code", deviceId)
-    .in("sensor_key", ["ambient_temperature", "ambient_humidity"])
-    .order("recorded_at", { ascending: hours !== null })
-    .limit(Math.min(limit * 2, 50000));
+  const ascending = hours !== null;
+  const pageSize = 1000;
+  const maxRows = Math.min(limit * 2, 50000);
+  const rows = [];
 
-  if (hours !== null) {
-    query = query.gte(
-      "recorded_at",
-      new Date(Date.now() - hours * 60 * 60 * 1000).toISOString()
-    );
-  }
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const to = Math.min(from + pageSize, maxRows) - 1;
+    let query = supabase
+      .from("sensor_readings_context")
+      .select(
+        "ingestion_batch_id,recorded_at,received_at,sensor_id,sensor_key,value_numeric,quality"
+      )
+      .eq("device_code", deviceId)
+      .in("sensor_key", ["ambient_temperature", "ambient_humidity"])
+      .order("recorded_at", { ascending })
+      .order("sensor_key", { ascending: true })
+      .range(from, to);
 
-  const { data, error } = await query;
-  if (error) {
-    if (["42P01", "PGRST204", "PGRST205"].includes(String(error.code || ""))) {
-      return { available: false, values: new Map() };
+    if (hours !== null) {
+      query = query.gte(
+        "recorded_at",
+        new Date(Date.now() - hours * 60 * 60 * 1000).toISOString()
+      );
     }
-    throw error;
+
+    const { data, error } = await query;
+    if (error) {
+      if (["42P01", "42703", "PGRST204", "PGRST205"].includes(String(error.code || ""))) {
+        return { available: false, rows: [] };
+      }
+      throw error;
+    }
+
+    rows.push(...(data || []));
+    if (!data || data.length < to - from + 1) break;
   }
 
-  const values = new Map();
-  for (const row of data || []) {
-    const timestamp = new Date(row.recorded_at).getTime();
-    if (!Number.isFinite(timestamp)) continue;
-    const current = values.get(timestamp) || {};
-    current[`${row.sensor_key}_quality`] = row.quality;
-    current[row.sensor_key] =
-      row.quality === "missing" || row.quality === "invalid"
-        ? null
-        : row.value_numeric === null || row.value_numeric === undefined
-          ? null
-          : Number(row.value_numeric);
-    values.set(timestamp, current);
-  }
-  return { available: true, values };
+  return { available: true, rows };
 }
 
 async function fetchSensorSemantics(supabase, deviceId) {
@@ -186,10 +190,9 @@ export async function GET(request, context) {
       fetchSensorSemantics(supabase, deviceId),
     ]);
 
-    const history = (data || [])
+    const legacyHistory = (data || [])
       .map((row) => {
         const timestamp = new Date(row.created_at).getTime();
-        const normalized = normalizedAmbient.values.get(timestamp);
         const legacyMainIsUnambiguous =
           semantics.version < 2 ||
           (semantics.sinceMs !== null && timestamp >= semantics.sinceMs);
@@ -197,18 +200,14 @@ export async function GET(request, context) {
         created_at: row.created_at,
         timestamp,
         temperature:
-          normalizedAmbient.available
-            ? normalized?.ambient_temperature ?? null
-            : !legacyMainIsUnambiguous
-              ? null
+          !legacyMainIsUnambiguous
+            ? null
             : row.temperature === null || row.temperature === undefined
             ? null
             : Number(row.temperature),
         humidity:
-          normalizedAmbient.available
-            ? normalized?.ambient_humidity ?? null
-            : !legacyMainIsUnambiguous
-              ? null
+          !legacyMainIsUnambiguous
+            ? null
             : row.humidity === null || row.humidity === undefined
             ? null
             : Number(row.humidity),
@@ -221,8 +220,8 @@ export async function GET(request, context) {
             ? null
             : Number(row.exterior_humidity),
         exterior_sensor_ok: toBoolean(row.exterior_sensor_ok),
-        temperature_quality: normalizedAmbient.available ? normalized?.ambient_temperature_quality ?? "missing" : "unknown",
-        humidity_quality: normalizedAmbient.available ? normalized?.ambient_humidity_quality ?? "missing" : "unknown",
+        temperature_quality: "unknown",
+        humidity_quality: "unknown",
         device_status: row.device_status,
         alarm_ack: row.alarm_ack,
         alarm_ack_count:
@@ -292,14 +291,17 @@ export async function GET(request, context) {
           row.offline_captured === null || row.offline_captured === undefined
             ? null
             : toBoolean(row.offline_captured),
-        sensor_semantics_source: normalizedAmbient.available
-          ? "normalized_ambient"
-          : legacyMainIsUnambiguous
+        sensor_semantics_source: legacyMainIsUnambiguous
             ? "legacy_main"
             : "ambiguous_legacy_hidden",
       };
       })
       .filter((row) => Number.isFinite(row.timestamp));
+
+    const coreHistory = normalizedAmbient.available
+      ? buildCoreHistoryRows(normalizedAmbient.rows)
+      : [];
+    const history = mergeCoreAndLegacyHistory(coreHistory, legacyHistory);
 
     return Response.json(history);
   } catch (error) {
