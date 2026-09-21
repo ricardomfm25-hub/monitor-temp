@@ -2,6 +2,7 @@ import { createClient } from "@/utils/supabase/server";
 import {
   evaluateCommunicationHealth,
   getOfflineLimitMs,
+  getRuntimeEvidence,
 } from "@/app/communication-health.mjs";
 
 export const dynamic = "force-dynamic";
@@ -196,13 +197,14 @@ async function requireDeviceAccess(supabase, deviceId) {
   return { ok: true, user, profile, canEdit: Boolean(access.can_edit) };
 }
 
-function getDiagnostics(device, config, latestReading) {
+function getDiagnostics(device, config, latestReading, latestIngestionBatch) {
   const diagnostics = {
     ...(device?.diagnostics || {}),
     ...(device?.telemetry || {}),
   };
 
   const communicationDiagnostics = config.communication_diagnostics || {};
+  const runtimeEvidence = getRuntimeEvidence(latestIngestionBatch);
   return {
     api_contract: device?.api_contract || config.api_contract || API_CONTRACT,
     firmware_version:
@@ -219,11 +221,13 @@ function getDiagnostics(device, config, latestReading) {
     sensor_status:
       device?.sensor_status || diagnostics.sensor_status || config.sensor_status || null,
     uptime_s:
+      runtimeEvidence.uptime_s ??
       communicationDiagnostics.uptime_s ??
       device?.uptime_s ??
       diagnostics.uptime_s ??
       null,
     online_since:
+      runtimeEvidence.online_since ??
       communicationDiagnostics.boot_started_at ??
       device?.online_since ??
       diagnostics.online_since ??
@@ -336,6 +340,7 @@ export async function GET(_request, context) {
       { count: alerts24h, error: alertsError },
       { count: readings24h, error: readingsError },
       { data: communicationRows, error: communicationRowsError },
+      { data: latestIngestionBatch, error: latestIngestionBatchError },
       normalizedEnvironment,
     ] = await Promise.all([
       supabase
@@ -364,6 +369,13 @@ export async function GET(_request, context) {
         .gte("recorded_at", since24hIso)
         .order("recorded_at", { ascending: true })
         .limit(2500),
+      supabase
+        .from("ingestion_batches")
+        .select("recorded_at,received_at,raw_payload")
+        .eq("device_id", device.id)
+        .order("received_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
       getLatestNormalizedEnvironment(supabase, deviceId),
     ]);
 
@@ -371,6 +383,7 @@ export async function GET(_request, context) {
     if (alertsError) throw alertsError;
     if (readingsError) throw readingsError;
     if (communicationRowsError) throw communicationRowsError;
+    if (latestIngestionBatchError) throw latestIngestionBatchError;
 
     const config = normalizeConfig(device.config || {});
     const contactTimes = [
@@ -436,7 +449,12 @@ export async function GET(_request, context) {
       alarmMask: useReadingSnapshot ? latestReading?.alarm_mask : null,
       computedStatus,
     });
-    const diagnostics = getDiagnostics(device, config, latestReading);
+    const diagnostics = getDiagnostics(
+      device,
+      config,
+      latestReading,
+      latestIngestionBatch
+    );
     const communicationHealth = evaluateCommunicationHealth({
       readings: communicationRows,
       sendIntervalS: config.send_interval_s,

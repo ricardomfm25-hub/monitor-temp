@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   evaluateCommunicationHealth,
   getOfflineLimitMs,
+  getRuntimeEvidence,
 } from "../smart-dashboard/src/app/communication-health.mjs";
 
 const NOW = Date.parse("2026-09-21T12:00:00.000Z");
@@ -108,4 +109,16 @@ test("legacy devices without uptime keep the conservative full-period baseline",
 test("offline threshold keeps cadence and configured grace", () => {
   assert.equal(getOfflineLimitMs(60, 6), 6 * MINUTE);
   assert.equal(getOfflineLimitMs(180, 1), 7.5 * MINUTE);
+});
+
+test("Core runtime evidence reconstructs the start of the current session", () => {
+  const evidence = getRuntimeEvidence({
+    received_at: "2026-09-21T12:00:00.000Z",
+    raw_payload: { uptime_s: 600 },
+  });
+
+  assert.deepEqual(evidence, {
+    uptime_s: 600,
+    online_since: "2026-09-21T11:50:00.000Z",
+  });
 });

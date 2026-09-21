@@ -16,6 +16,25 @@ function getReadingTimestamp(reading) {
   );
 }
 
+export function getRuntimeEvidence(latestIngestionBatch) {
+  const rawUptime = latestIngestionBatch?.raw_payload?.uptime_s;
+  const uptimeS =
+    rawUptime === null || rawUptime === undefined || rawUptime === ""
+      ? null
+      : Number(rawUptime);
+  const observedAt =
+    latestIngestionBatch?.received_at || latestIngestionBatch?.recorded_at || null;
+  const observedAtTs = toFiniteTimestamp(observedAt);
+
+  return {
+    uptime_s: Number.isFinite(uptimeS) ? uptimeS : null,
+    online_since:
+      Number.isFinite(uptimeS) && uptimeS >= 0 && observedAtTs !== null
+        ? new Date(observedAtTs - uptimeS * 1000).toISOString()
+        : null,
+  };
+}
+
 export function getOfflineLimitMs(sendIntervalS, offlineAlertAfterMin) {
   const configuredMs =
     Number.isFinite(Number(offlineAlertAfterMin)) && Number(offlineAlertAfterMin) > 0
