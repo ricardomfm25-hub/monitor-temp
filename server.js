@@ -1135,6 +1135,7 @@ async function persistDeviceState({ deviceRow, snapshot, source = "device_teleme
 function normalizeCommunicationDiagnostics(value, fallback = {}) {
   const source = value && typeof value === "object" ? value : {};
   const previous = fallback && typeof fallback === "object" ? fallback : {};
+  const normalizedAt = nowIso();
   const numeric = (key) =>
     source[key] === undefined ? previous[key] ?? null : toOptionalNumber(source[key]);
   const numericAlias = (canonicalKey, legacyKey) => {
@@ -1160,6 +1161,14 @@ function normalizeCommunicationDiagnostics(value, fallback = {}) {
 
   const wifiRssi = numericAlias("wifi_rssi", "rssi_dbm");
   const wifiSsid = textAlias("wifi_ssid", "ssid");
+  const receivedUptime =
+    source.uptime_s === undefined ? null : toOptionalNumber(source.uptime_s);
+  const uptimeS =
+    receivedUptime !== null ? receivedUptime : previous.uptime_s ?? null;
+  const bootStartedAt =
+    receivedUptime !== null && receivedUptime >= 0
+      ? new Date(Date.now() - receivedUptime * 1000).toISOString()
+      : previous.boot_started_at ?? null;
   let wifiQuality = "unknown";
   if (wifiRssi !== null) {
     if (wifiRssi >= -55) wifiQuality = "excellent";
@@ -1172,6 +1181,12 @@ function normalizeCommunicationDiagnostics(value, fallback = {}) {
     wifi_rssi: wifiRssi,
     wifi_ssid: wifiSsid,
     wifi_quality: wifiQuality,
+    uptime_s: uptimeS,
+    uptime_observed_at:
+      receivedUptime !== null
+        ? normalizedAt
+        : previous.uptime_observed_at ?? null,
+    boot_started_at: bootStartedAt,
     post_ok_count: numeric("post_ok_count"),
     post_fail_count: numeric("post_fail_count"),
     buffer_count: numeric("buffer_count"),
@@ -1186,7 +1201,7 @@ function normalizeCommunicationDiagnostics(value, fallback = {}) {
         : toBoolean(source.clock_synced),
     clock_sync_age_s: numeric("clock_sync_age_s"),
     free_heap: numeric("free_heap"),
-    updated_at: nowIso(),
+    updated_at: normalizedAt,
   };
 }
 
@@ -1559,6 +1574,8 @@ function getCommunicationHealth({
   sendIntervalS,
   offlineAlertAfterMin,
   deviceLastSeen,
+  deviceUptimeS,
+  deviceOnlineSince,
   periodHours = 24,
 }) {
   const expectedMs =
@@ -1567,14 +1584,45 @@ function getCommunicationHealth({
       : 60 * 1000;
 
   const offlineThresholdMs = getOfflineThresholdMs(sendIntervalS, offlineAlertAfterMin);
-  const periodMs = periodHours * 60 * 60 * 1000;
-  const expectedReadings = Math.max(1, Math.round(periodMs / expectedMs));
+  const periodEnd = Date.now();
+  const periodStart = periodEnd - periodHours * 60 * 60 * 1000;
+  const lastSeenTs = deviceLastSeen
+    ? new Date(deviceLastSeen).getTime()
+    : null;
+  const explicitOnlineSince = deviceOnlineSince
+    ? new Date(deviceOnlineSince).getTime()
+    : null;
+  const numericUptimeS =
+    deviceUptimeS === null || deviceUptimeS === undefined || deviceUptimeS === ""
+      ? Number.NaN
+      : Number(deviceUptimeS);
+  const uptimeOnlineSince =
+    !Number.isFinite(explicitOnlineSince) &&
+    Number.isFinite(lastSeenTs) &&
+    Number.isFinite(numericUptimeS) &&
+    numericUptimeS >= 0
+      ? lastSeenTs - numericUptimeS * 1000
+      : null;
+  const onlineSince = Number.isFinite(explicitOnlineSince)
+    ? explicitOnlineSince
+    : uptimeOnlineSince;
+  const evaluationStart = Math.min(
+    periodEnd,
+    Math.max(periodStart, onlineSince ?? periodStart)
+  );
+  const activeWindowMs = Math.max(0, periodEnd - evaluationStart);
+  const expectedReadings = Math.max(1, Math.floor(activeWindowMs / expectedMs));
 
   const sorted = [...(readings || [])]
     .map((item) => ({
       timestamp: new Date(item.created_at).getTime(),
     }))
-    .filter((item) => Number.isFinite(item.timestamp))
+    .filter(
+      (item) =>
+        Number.isFinite(item.timestamp) &&
+        item.timestamp >= evaluationStart &&
+        item.timestamp <= periodEnd
+    )
     .sort((a, b) => a.timestamp - b.timestamp);
 
   const receivedReadings = sorted.length;
@@ -1583,16 +1631,74 @@ function getCommunicationHealth({
     Math.min(100, Math.round((receivedReadings / expectedReadings) * 100))
   );
 
-  const lastDelayMs = deviceLastSeen
-    ? Date.now() - new Date(deviceLastSeen).getTime()
+  const lastDelayMs = Number.isFinite(lastSeenTs)
+    ? Math.max(0, periodEnd - lastSeenTs)
     : null;
+  const isOffline = lastDelayMs !== null && lastDelayMs > offlineThresholdMs;
+  const warmupWindowMs = Math.max(expectedMs * 3, 3 * 60 * 1000);
+  const isWarmingUp =
+    !isOffline &&
+    onlineSince !== null &&
+    activeWindowMs < warmupWindowMs;
+  const evaluationMetadata = {
+    evaluation_started_at: new Date(evaluationStart).toISOString(),
+    active_window_ms: activeWindowMs,
+    online_since:
+      onlineSince === null ? null : new Date(onlineSince).toISOString(),
+    warmup_window_ms: warmupWindowMs,
+    minimum_samples: 3,
+  };
+
+  if (isOffline) {
+    return {
+      ...evaluationMetadata,
+      score: 0,
+      label: "Offline",
+      tone: "bad",
+      summary: "Sem comunicação recente do dispositivo.",
+      evaluation_state: "offline",
+      delivery_pct: deliveryPct,
+      regularity_pct: 0,
+      expected_readings: expectedReadings,
+      received_readings: receivedReadings,
+      expected_interval_ms: expectedMs,
+      offline_threshold_ms: offlineThresholdMs,
+      last_delay_ms: lastDelayMs,
+      max_gap_ms: null,
+      relevant_gap_count: 0,
+      severe_gap_count: 0,
+    };
+  }
+
+  if (isWarmingUp) {
+    return {
+      ...evaluationMetadata,
+      score: null,
+      label: "A estabilizar",
+      tone: "neutral",
+      summary: "A recolher as primeiras leituras antes de avaliar a estabilidade.",
+      evaluation_state: "warming_up",
+      delivery_pct: deliveryPct,
+      regularity_pct: null,
+      expected_readings: expectedReadings,
+      received_readings: receivedReadings,
+      expected_interval_ms: expectedMs,
+      offline_threshold_ms: offlineThresholdMs,
+      last_delay_ms: lastDelayMs,
+      max_gap_ms: null,
+      relevant_gap_count: 0,
+      severe_gap_count: 0,
+    };
+  }
 
   if (!sorted.length) {
     return {
+      ...evaluationMetadata,
       score: 0,
       label: "Sem dados",
       tone: "neutral",
       summary: "Sem leituras suficientes para avaliar.",
+      evaluation_state: "insufficient_data",
       delivery_pct: deliveryPct,
       regularity_pct: 0,
       expected_readings: expectedReadings,
@@ -1639,13 +1745,7 @@ function getCommunicationHealth({
   let tone = "good";
   let summary = "Boa cobertura com apenas pequenas falhas pontuais.";
 
-  const isOffline = lastDelayMs !== null && lastDelayMs > offlineThresholdMs;
-
-  if (isOffline) {
-    label = "Offline";
-    tone = "bad";
-    summary = "Sem comunicação recente do dispositivo.";
-  } else if (
+  if (
     deliveryPct >= 98 &&
     relevantGapCount <= 1 &&
     severeGapCount === 0
@@ -1671,10 +1771,12 @@ function getCommunicationHealth({
   }
 
   return {
+    ...evaluationMetadata,
     score: regularityPct,
     label,
     tone,
     summary,
+    evaluation_state: "ready",
     delivery_pct: deliveryPct,
     regularity_pct: regularityPct,
     expected_readings: expectedReadings,
@@ -4029,6 +4131,7 @@ app.post("/api/temperature", async (req, res) => {
       clock_synced,
       clock_sync_age_s,
       free_heap,
+      uptime_s,
     } = req.body;
 
     const incomingFirmwareVersion =
@@ -4124,6 +4227,7 @@ app.post("/api/temperature", async (req, res) => {
         clock_sync_age_s:
           communication_diagnostics?.clock_sync_age_s ?? clock_sync_age_s,
         free_heap: communication_diagnostics?.free_heap ?? free_heap,
+        uptime_s: communication_diagnostics?.uptime_s ?? uptime_s,
       },
       cfg.communication_diagnostics
     );
@@ -4640,6 +4744,8 @@ app.get("/api/dashboard/device/:id", async (req, res) => {
       sendIntervalS: cfg.send_interval_s,
       offlineAlertAfterMin: cfg.offline_alert_after_min,
       deviceLastSeen: lastSeenIso,
+      deviceUptimeS: cfg.communication_diagnostics?.uptime_s,
+      deviceOnlineSince: cfg.communication_diagnostics?.boot_started_at,
       periodHours: 24,
     });
 
@@ -4736,6 +4842,8 @@ app.get("/api/dashboard/device/:id/health", async (req, res) => {
       sendIntervalS: cfg.send_interval_s,
       offlineAlertAfterMin: cfg.offline_alert_after_min,
       deviceLastSeen: deviceRow.last_seen,
+      deviceUptimeS: cfg.communication_diagnostics?.uptime_s,
+      deviceOnlineSince: cfg.communication_diagnostics?.boot_started_at,
       periodHours: hours,
     });
 
@@ -5026,6 +5134,8 @@ app.get(["/api/device/:id/report", "/api/dashboard/device/:id/report"], async (r
       readings: rows,
       sendIntervalS: cfg.send_interval_s,
       deviceLastSeen: deviceRow?.last_seen || rows[rows.length - 1]?.created_at || null,
+      deviceUptimeS: cfg.communication_diagnostics?.uptime_s,
+      deviceOnlineSince: cfg.communication_diagnostics?.boot_started_at,
       periodHours,
     });
     const alertHistory = mergeReportAlertHistory(

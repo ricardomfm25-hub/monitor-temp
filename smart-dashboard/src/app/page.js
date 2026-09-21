@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { buildChartSamples, measurementState, smoothChartLine } from "./chart-semantics.mjs";
+import {
+  evaluateCommunicationHealth,
+  getOfflineLimitMs,
+} from "./communication-health.mjs";
 import { useRouter } from "next/navigation";
 import { createClient } from "../utils/supabase/client";
 import { FirmwareVersionBadge } from "./components/FirmwareVersionBadge";
@@ -610,6 +614,7 @@ const EN_OPERATIONAL_TEXT = {
   "Atenção": "Attention",
   "Excelente": "Excellent",
   "Estável": "Stable",
+  "A estabilizar": "Stabilizing",
   "Com falhas": "With issues",
   "Instável": "Unstable",
   "Boa cobertura com apenas pequenas falhas pontuais.": "Good coverage with only minor occasional issues.",
@@ -617,6 +622,7 @@ const EN_OPERATIONAL_TEXT = {
   "Existem falhas pontuais, mas a comunicação continua aceitável.": "There are occasional issues, but communication remains acceptable.",
   "Perdas ou gaps relevantes na comunicação.": "Relevant losses or gaps in communication.",
   "Sem comunicação recente do dispositivo.": "No recent communication from the device.",
+  "A recolher as primeiras leituras antes de avaliar a estabilidade.": "Collecting the first readings before evaluating stability.",
   "Sem leituras suficientes para avaliar.": "Not enough readings to evaluate.",
   "Sem leituras suficientes para avaliar tendência.": "Not enough readings to evaluate the trend.",
   "Sem tendência relevante": "No relevant trend",
@@ -912,20 +918,6 @@ function parseBoolean(value) {
     if (["0", "false", "no", "nao", "não"].includes(normalized)) return false;
   }
   return null;
-}
-
-function getOfflineLimitMs(sendIntervalS, offlineAlertAfterMin) {
-  const configuredMs =
-    Number.isFinite(Number(offlineAlertAfterMin)) && Number(offlineAlertAfterMin) > 0
-      ? Number(offlineAlertAfterMin) * 60 * 1000
-      : 6 * 60 * 1000;
-
-  const cadenceGraceMs =
-    Number.isFinite(Number(sendIntervalS)) && Number(sendIntervalS) > 0
-      ? Number(sendIntervalS) * 1000 * 2.5
-      : 0;
-
-  return Math.max(configuredMs, cadenceGraceMs, 180 * 1000);
 }
 
 function getEffectiveStatus(device, sendIntervalS, offlineAlertAfterMin) {
@@ -1310,136 +1302,21 @@ function getCommunicationHealth({
   sendIntervalS,
   offlineAlertAfterMin,
   deviceLastSeen,
+  deviceUptimeS,
+  deviceOnlineSince,
   periodKey,
 }) {
   const { start, end } = getPeriodWindow(periodKey);
-
-  const sorted = [...(rawReadings || [])]
-    .filter((item) => Number.isFinite(item?.timestamp))
-    .filter((item) => item.timestamp >= start && item.timestamp <= end)
-    .sort((a, b) => a.timestamp - b.timestamp);
-
-  const expectedMs =
-    Number.isFinite(Number(sendIntervalS)) && Number(sendIntervalS) > 0
-      ? Number(sendIntervalS) * 1000
-      : 60 * 1000;
-
-  const offlineThresholdMs = getOfflineLimitMs(sendIntervalS, offlineAlertAfterMin);
-  const periodMs = Math.max(end - start, expectedMs);
-  const expectedReadings = Math.max(1, Math.round(periodMs / expectedMs));
-  const receivedReadings = sorted.length;
-
-  const deliveryPct = Math.max(
-    0,
-    Math.min(100, Math.round((receivedReadings / expectedReadings) * 100))
-  );
-
-  const lastDelayMs = deviceLastSeen
-    ? Date.now() - new Date(deviceLastSeen).getTime()
-    : null;
-
-  if (!sorted.length) {
-    return {
-      score: 0,
-      label: "Sem dados",
-      tone: "neutral",
-      summary: "Sem leituras suficientes para avaliar.",
-      delivery_pct: deliveryPct,
-      regularity_pct: 0,
-      expected_readings: expectedReadings,
-      received_readings: receivedReadings,
-      expected_interval_ms: expectedMs,
-      offline_threshold_ms: offlineThresholdMs,
-      last_delay_ms: lastDelayMs,
-      max_gap_ms: null,
-      relevant_gap_count: 0,
-      severe_gap_count: 0,
-    };
-  }
-
-  const relevantGapThresholdMs = Math.max(expectedMs * 3.5, 150 * 1000);
-  const severeGapThresholdMs = Math.max(expectedMs * 3, offlineThresholdMs);
-
-  let maxGapMs = 0;
-  let relevantGapCount = 0;
-  let severeGapCount = 0;
-
-  for (let i = 1; i < sorted.length; i += 1) {
-    const delta = sorted[i].timestamp - sorted[i - 1].timestamp;
-    if (!Number.isFinite(delta) || delta <= 0) continue;
-
-    if (delta > maxGapMs) maxGapMs = delta;
-    if (delta >= relevantGapThresholdMs) relevantGapCount += 1;
-    if (delta >= severeGapThresholdMs) severeGapCount += 1;
-  }
-
-  let penalty = 0;
-  penalty += relevantGapCount * 2;
-  penalty += severeGapCount * 8;
-
-  if (lastDelayMs !== null) {
-    if (lastDelayMs > Math.max(expectedMs * 4, 2 * 60 * 1000)) penalty += 6;
-    if (lastDelayMs > offlineThresholdMs * 0.7) {
-      penalty += 10;
-    }
-  }
-
-  const regularityPct = Math.max(
-    0,
-    Math.min(100, Math.round(deliveryPct - penalty))
-  );
-
-  let label = "Estável";
-  let tone = "good";
-  let summary = "Boa cobertura com apenas pequenas falhas pontuais.";
-
-  const isOffline = lastDelayMs !== null && lastDelayMs > offlineThresholdMs;
-
-  if (isOffline) {
-    label = "Offline";
-    tone = "bad";
-    summary = "Sem comunicação recente do dispositivo.";
-  } else if (
-    deliveryPct >= 98 &&
-    relevantGapCount <= 1 &&
-    severeGapCount === 0
-  ) {
-    label = "Excelente";
-    tone = "good";
-    summary = "Cobertura muito alta e comunicação muito consistente.";
-  } else if (
-    deliveryPct >= 90 &&
-    severeGapCount === 0
-  ) {
-    label = "Estável";
-    tone = "good";
-    summary = "Boa cobertura com apenas pequenas falhas pontuais.";
-  } else if (deliveryPct >= 80 && severeGapCount <= 2) {
-    label = "Com falhas";
-    tone = "warn";
-    summary = "Existem falhas pontuais, mas a comunicação continua aceitável.";
-  } else {
-    label = "Instável";
-    tone = "bad";
-    summary = "Perdas ou gaps relevantes na comunicação.";
-  }
-
-  return {
-    score: regularityPct,
-    label,
-    tone,
-    summary,
-    delivery_pct: deliveryPct,
-    regularity_pct: regularityPct,
-    expected_readings: expectedReadings,
-    received_readings: receivedReadings,
-    expected_interval_ms: expectedMs,
-    offline_threshold_ms: offlineThresholdMs,
-    last_delay_ms: lastDelayMs,
-    max_gap_ms: maxGapMs || null,
-    relevant_gap_count: relevantGapCount,
-    severe_gap_count: severeGapCount,
-  };
+  return evaluateCommunicationHealth({
+    readings: rawReadings,
+    sendIntervalS,
+    offlineAlertAfterMin,
+    deviceLastSeen,
+    deviceUptimeS,
+    deviceOnlineSince,
+    periodStart: start,
+    periodEnd: end,
+  });
 }
 
 function getMinutesDiff(a, b) {
@@ -3947,7 +3824,9 @@ function OperationalInsightCard({ items, theme = "dark" }) {
 
 
 function SmartClientInsight({ communicationHealth, isOffline, statusInfo, summary24h }) {
-  const lowCoverage = (communicationHealth?.delivery_pct ?? 100) < 90;
+  const communicationReady = communicationHealth?.evaluation_state === "ready";
+  const lowCoverage =
+    communicationReady && (communicationHealth?.delivery_pct ?? 100) < 90;
   const noReadings24h = (summary24h?.totalReadings ?? 0) === 0;
 
   let title = "Recomendação STS";
@@ -3958,6 +3837,10 @@ function SmartClientInsight({ communicationHealth, isOffline, statusInfo, summar
     title = "Verificação recomendada";
     detail = "Confirmar alimentação, Wi-Fi e posição do dispositivo antes de confiar nos valores.";
     tag = "Dispositivo offline";
+  } else if (communicationHealth?.evaluation_state === "warming_up") {
+    title = "Monitorização a iniciar";
+    detail = "A recolher as primeiras leituras antes de avaliar a estabilidade da comunicação.";
+    tag = "Inicialização";
   } else if (noReadings24h) {
     title = "Sem leituras recentes";
     detail = "Não existem dados suficientes nas últimas 24h para avaliar a operação.";
@@ -4844,6 +4727,14 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
               last_seen_seconds:
                 overviewData?.last_seen_seconds ?? baseDeviceData?.last_seen_seconds ?? null,
               communication_health: overviewData?.communication_health || null,
+              uptime_s:
+                overviewData?.uptime_s ??
+                baseDeviceData?.config?.communication_diagnostics?.uptime_s ??
+                null,
+              online_since:
+                overviewData?.online_since ??
+                baseDeviceData?.config?.communication_diagnostics?.boot_started_at ??
+                null,
               alarm_mask: overviewData?.alarm_mask ?? null,
               alarm_reason: overviewData?.alarm_reason || null,
               status_reason: overviewData?.status_reason || null,
@@ -5243,9 +5134,19 @@ const communicationHealth = useMemo(
       sendIntervalS,
       offlineAlertAfterMin,
       deviceLastSeen: device?.last_seen,
+      deviceUptimeS: device?.uptime_s,
+      deviceOnlineSince: device?.online_since,
       periodKey: diagnosticsPeriod,
     }),
-  [liveReadings, sendIntervalS, offlineAlertAfterMin, device?.last_seen, diagnosticsPeriod]
+  [
+    liveReadings,
+    sendIntervalS,
+    offlineAlertAfterMin,
+    device?.last_seen,
+    device?.uptime_s,
+    device?.online_since,
+    diagnosticsPeriod,
+  ]
 );
 
   // Estado operacional fixo: nunca depende dos seletores de gráficos/diagnóstico.
@@ -5257,9 +5158,18 @@ const communicationHealth = useMemo(
         sendIntervalS,
         offlineAlertAfterMin,
         deviceLastSeen: device?.last_seen,
+        deviceUptimeS: device?.uptime_s,
+        deviceOnlineSince: device?.online_since,
         periodKey: "24h",
       }),
-    [liveReadings, sendIntervalS, offlineAlertAfterMin, device?.last_seen]
+    [
+      liveReadings,
+      sendIntervalS,
+      offlineAlertAfterMin,
+      device?.last_seen,
+      device?.uptime_s,
+      device?.online_since,
+    ]
   );
 
   const recentAlerts = useMemo(() => {
@@ -6196,7 +6106,7 @@ function downloadPdfReport() {
                   ? t("updating")
                   : localizeOperationalText(statusInfo.label, language)}
               </div>
-              {!deviceSwitchLoading && operationalCommunicationHealth.tone !== "good" ? (
+              {!deviceSwitchLoading && ["warn", "bad"].includes(operationalCommunicationHealth.tone) ? (
                 <button
                   type="button"
                   title={`${localizeOperationalText(

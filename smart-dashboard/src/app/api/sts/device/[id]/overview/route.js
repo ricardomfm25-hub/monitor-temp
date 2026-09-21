@@ -1,4 +1,8 @@
 import { createClient } from "@/utils/supabase/server";
+import {
+  evaluateCommunicationHealth,
+  getOfflineLimitMs,
+} from "@/app/communication-health.mjs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -112,70 +116,6 @@ function isMaintenanceActive(config) {
   return Number.isFinite(ts) && ts > Date.now();
 }
 
-function getOfflineLimitMs(sendIntervalS, offlineAlertAfterMin) {
-  const configuredMs =
-    Number.isFinite(Number(offlineAlertAfterMin)) && Number(offlineAlertAfterMin) > 0
-      ? Number(offlineAlertAfterMin) * 60 * 1000
-      : 6 * 60 * 1000;
-
-  const cadenceGraceMs =
-    Number.isFinite(Number(sendIntervalS)) && Number(sendIntervalS) > 0
-      ? Number(sendIntervalS) * 1000 * 2.5
-      : 0;
-
-  return Math.max(configuredMs, cadenceGraceMs, 180 * 1000);
-}
-
-function getCommunicationHealth(readings, config, lastSeen) {
-  const expectedIntervalMs = Math.max(1, Number(config.send_interval_s || 60)) * 1000;
-  const expectedReadings = Math.max(1, Math.round((24 * 60 * 60 * 1000) / expectedIntervalMs));
-  const timestamps = (readings || [])
-    .map((row) => new Date(row.created_at).getTime())
-    .filter(Number.isFinite)
-    .sort((a, b) => a - b);
-  const gaps = timestamps.slice(1).map((value, index) => value - timestamps[index]);
-  const offlineLimitMs = getOfflineLimitMs(
-    config.send_interval_s,
-    config.offline_alert_after_min
-  );
-  const maxGapMs = gaps.length ? Math.max(...gaps) : null;
-  const degradedGapCount = gaps.filter(
-    (gap) => gap >= Math.max(expectedIntervalMs * 3, 3 * 60 * 1000)
-  ).length;
-  const severeGapCount = gaps.filter((gap) => gap >= offlineLimitMs).length;
-  const deliveryPct = Math.min(100, Math.round((timestamps.length / expectedReadings) * 100));
-  const lastDelayMs = lastSeen ? Math.max(0, Date.now() - new Date(lastSeen).getTime()) : null;
-  const degraded =
-    severeGapCount > 0 ||
-    degradedGapCount >= 2 ||
-    (lastDelayMs !== null && lastDelayMs >= Math.min(5 * 60 * 1000, offlineLimitMs * 0.7));
-
-  return {
-    score: Math.max(0, Math.min(100, deliveryPct - degradedGapCount * 2 - severeGapCount * 8)),
-    label: lastDelayMs !== null && lastDelayMs > offlineLimitMs
-      ? "Offline"
-      : degraded
-      ? "Comunicação degradada"
-      : deliveryPct >= 98
-      ? "Excelente"
-      : "Estável",
-    tone: lastDelayMs !== null && lastDelayMs > offlineLimitMs
-      ? "bad"
-      : degraded
-      ? "warn"
-      : "good",
-    delivery_pct: deliveryPct,
-    expected_readings: expectedReadings,
-    received_readings: timestamps.length,
-    expected_interval_ms: expectedIntervalMs,
-    offline_threshold_ms: offlineLimitMs,
-    last_delay_ms: lastDelayMs,
-    max_gap_ms: maxGapMs,
-    relevant_gap_count: degradedGapCount,
-    severe_gap_count: severeGapCount,
-  };
-}
-
 function getStatus({ online, temperature, humidity, config }) {
   if (!online) return "offline";
 
@@ -278,7 +218,16 @@ function getDiagnostics(device, config, latestReading) {
       null,
     sensor_status:
       device?.sensor_status || diagnostics.sensor_status || config.sensor_status || null,
-    uptime_s: device?.uptime_s ?? diagnostics.uptime_s ?? null,
+    uptime_s:
+      communicationDiagnostics.uptime_s ??
+      device?.uptime_s ??
+      diagnostics.uptime_s ??
+      null,
+    online_since:
+      communicationDiagnostics.boot_started_at ??
+      device?.online_since ??
+      diagnostics.online_since ??
+      null,
     power_state: device?.power_state ?? diagnostics.power_state ?? null,
     battery_pct:
       device?.battery_pct ??
@@ -402,16 +351,18 @@ export async function GET(_request, context) {
         .eq("device_id", deviceId)
         .gte("sent_at", since24hIso),
       supabase
-        .from("readings")
+        .from("sensor_readings_context")
         .select("*", { count: "exact", head: true })
-        .eq("device_id", deviceId)
-        .gte("created_at", since24hIso),
+        .eq("device_code", deviceId)
+        .eq("sensor_key", "ambient_temperature")
+        .gte("recorded_at", since24hIso),
       supabase
-        .from("readings")
-        .select("created_at")
-        .eq("device_id", deviceId)
-        .gte("created_at", since24hIso)
-        .order("created_at", { ascending: true })
+        .from("sensor_readings_context")
+        .select("recorded_at")
+        .eq("device_code", deviceId)
+        .eq("sensor_key", "ambient_temperature")
+        .gte("recorded_at", since24hIso)
+        .order("recorded_at", { ascending: true })
         .limit(2500),
       getLatestNormalizedEnvironment(supabase, deviceId),
     ]);
@@ -486,11 +437,16 @@ export async function GET(_request, context) {
       computedStatus,
     });
     const diagnostics = getDiagnostics(device, config, latestReading);
-    const communicationHealth = getCommunicationHealth(
-      communicationRows,
-      config,
-      lastSeen
-    );
+    const communicationHealth = evaluateCommunicationHealth({
+      readings: communicationRows,
+      sendIntervalS: config.send_interval_s,
+      offlineAlertAfterMin: config.offline_alert_after_min,
+      deviceLastSeen: lastSeen,
+      deviceUptimeS: diagnostics.uptime_s,
+      deviceOnlineSince: diagnostics.online_since,
+      periodStart: new Date(since24hIso).getTime(),
+      periodEnd: Date.now(),
+    });
 
     return Response.json({
       device_id: deviceId,
