@@ -1,3 +1,4 @@
+import { requireDeviceAccess } from "@/lib/core-access";
 import { createClient } from "@/utils/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -8,49 +9,6 @@ async function getDeviceId(context) {
   return params?.id ? decodeURIComponent(params.id) : null;
 }
 
-async function requireDeviceAccess(supabase, deviceId, { requireEdit = false } = {}) {
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser();
-
-  if (userError || !user) {
-    return { ok: false, status: 401, error: "Sessão inválida ou expirada." };
-  }
-
-  const { data: profile, error: profileError } = await supabase
-    .from("profiles")
-    .select("id, role, is_active")
-    .eq("id", user.id)
-    .maybeSingle();
-
-  if (profileError) {
-    return { ok: false, status: 500, error: "Erro ao validar perfil." };
-  }
-
-  if (!profile || !profile.is_active) {
-    return { ok: false, status: 403, error: "Utilizador sem acesso ativo." };
-  }
-
-  if (profile.role === "super_admin") return { ok: true, user, profile, canEdit: true };
-
-  const { data: access, error: accessError } = await supabase
-    .from("device_access")
-    .select("can_view, can_edit")
-    .eq("user_id", user.id)
-    .eq("device_id", deviceId)
-    .maybeSingle();
-
-  if (accessError) {
-    return { ok: false, status: 500, error: "Erro ao validar acesso." };
-  }
-
-  if (!access?.can_view || (requireEdit && !access?.can_edit)) {
-    return { ok: false, status: 403, error: "Sem permissão para este dispositivo." };
-  }
-
-  return { ok: true, user, profile, canEdit: Boolean(access.can_edit) };
-}
 
 function normalizeAlert(row, index) {
   const type = row.type || "system";
@@ -86,35 +44,7 @@ function parseNumber(value) {
   return Number.isFinite(numeric) ? numeric : null;
 }
 
-function normalizeConfig(config = {}) {
-  const alertState = config.alert_state || {};
-  return {
-    ...config,
-    temp_low_c: parseNumber(config.temp_low_c) ?? 18,
-    temp_high_c: parseNumber(config.temp_high_c) ?? 25,
-    hum_low: parseNumber(config.hum_low) ?? 30,
-    hum_high: parseNumber(config.hum_high) ?? 60,
-    alert_state: {
-      ...alertState,
-      temp_active: Boolean(alertState.temp_active),
-      hum_active: Boolean(alertState.hum_active),
-      offline_active: Boolean(alertState.offline_active),
-    },
-  };
-}
 
-function isCurrentReadingInsideLimits(device, config) {
-  const temp = parseNumber(device?.last_temperature);
-  const hum = parseNumber(device?.last_humidity);
-  if (temp === null || hum === null) return false;
-
-  return (
-    temp >= config.temp_low_c &&
-    temp <= config.temp_high_c &&
-    hum >= config.hum_low &&
-    hum <= config.hum_high
-  );
-}
 
 export async function GET(_request, context) {
   const supabase = await createClient();
@@ -177,86 +107,12 @@ export async function POST(request, context) {
 
   try {
     const body = await request.json().catch(() => ({}));
-    const note = String(body?.note || "Regularizacao manual pelo operador.").slice(0, 240);
-
-    const { data: device, error: deviceError } = await supabase
-      .from("devices")
-      .select("*")
-      .eq("device_id", deviceId)
-      .maybeSingle();
-
-    if (deviceError) throw deviceError;
-    if (!device) {
-      return Response.json({ error: "Dispositivo nao encontrado." }, { status: 404 });
-    }
-
-    const config = normalizeConfig(device.config || {});
-    const nowIso = new Date().toISOString();
-    const nextConfig = {
-      ...(device.config || {}),
-      alert_state: {
-        ...config.alert_state,
-        temp_active: false,
-        hum_active: false,
-        offline_active: false,
-        temp_last_resolved_at: nowIso,
-        hum_last_resolved_at: nowIso,
-        offline_last_resolved_at: nowIso,
-      },
-    };
-
-    const insideLimits = isCurrentReadingInsideLimits(device, config);
-    const deviceOffline =
-      device.online === false ||
-      String(device.status || "").toUpperCase() === "OFFLINE";
-    if (!insideLimits || deviceOffline) {
-      return Response.json(
-        {
-          error:
-            "Não é seguro regularizar: o dispositivo deve estar online e as leituras atuais dentro dos limites.",
-        },
-        { status: 409 }
-      );
-    }
-
-    const updatePayload = {
-      config: nextConfig,
-      updated_at: nowIso,
-      status: "NORMAL",
-    };
-
-    const { error: updateError } = await supabase
-      .from("devices")
-      .update(updatePayload)
-      .eq("device_id", deviceId);
-
-    if (updateError) throw updateError;
-
-    const { error: insertError } = await supabase.from("alerts").insert([
-      {
-        device_id: deviceId,
-        type: "system",
-        event: "resolved",
-        title: "Alertas regularizados manualmente",
-        message: note,
-        temperature: device.last_temperature ?? null,
-        humidity: device.last_humidity ?? null,
-        sent_at: nowIso,
-      },
-    ]);
-
-    if (insertError) throw insertError;
-
-    return Response.json({
-      message: "Alertas ativos regularizados com sucesso.",
-      alert_state: nextConfig.alert_state,
-      status: updatePayload.status,
+    const { data, error } = await supabase.rpc("sts_regularize_alerts", {
+      p_code: deviceId, p_note: String(body.note || "Regularização manual pelo operador.").slice(0, 240),
     });
-  } catch (error) {
-    console.error("Erro na API alerts POST:", error);
-    return Response.json(
-      { error: "Erro interno ao regularizar alertas." },
-      { status: 500 }
-    );
+    if (error) return Response.json({ error: "Não foi possível regularizar atomicamente. Verifique comunicação e limites." }, { status: 409 });
+    return Response.json(data);
+  } catch {
+    return Response.json({ error: "Serviço de alertas indisponível." }, { status: 503 });
   }
 }

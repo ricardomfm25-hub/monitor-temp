@@ -1,3 +1,5 @@
+import { updateDeviceSafely } from "@/lib/core-write";
+import { requireDeviceAccess } from "@/lib/core-access";
 import { createClient } from "@/utils/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -61,51 +63,6 @@ async function getDeviceId(context) {
   return params?.id ? decodeURIComponent(params.id) : null;
 }
 
-async function requireDeviceAccess(supabase, deviceId, { requireEdit = false } = {}) {
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser();
-
-  if (userError || !user) {
-    return { ok: false, status: 401, error: "Sessão inválida ou expirada." };
-  }
-
-  const { data: profile, error: profileError } = await supabase
-    .from("profiles")
-    .select("id, role, is_active")
-    .eq("id", user.id)
-    .maybeSingle();
-
-  if (profileError) {
-    return { ok: false, status: 500, error: "Erro ao validar perfil." };
-  }
-
-  if (!profile || !profile.is_active) {
-    return { ok: false, status: 403, error: "Utilizador sem acesso ativo." };
-  }
-
-  if (profile.role === "super_admin") {
-    return { ok: true, user, profile, canEdit: true };
-  }
-
-  const { data: access, error: accessError } = await supabase
-    .from("device_access")
-    .select("can_view, can_edit")
-    .eq("user_id", user.id)
-    .eq("device_id", deviceId)
-    .maybeSingle();
-
-  if (accessError) {
-    return { ok: false, status: 500, error: "Erro ao validar acesso." };
-  }
-
-  if (!access?.can_view || (requireEdit && !access?.can_edit)) {
-    return { ok: false, status: 403, error: "Sem permissão para este dispositivo." };
-  }
-
-  return { ok: true, user, profile, canEdit: Boolean(access.can_edit) };
-}
 
 function validateConfig(config) {
   const errors = [];
@@ -180,7 +137,7 @@ export async function GET(_request, context) {
     console.error("Erro na API config GET:", error);
     return Response.json(
       { error: "Erro interno ao carregar configuração." },
-      { status: 500 }
+      { status: error.status || 500 }
     );
   }
 }
@@ -295,7 +252,13 @@ export async function POST(request, context) {
     const payload = {
       config: {
         ...(device.config || {}),
-        ...nextConfig,
+        ...Object.fromEntries([...NUMERIC_FIELDS, "buzzer_enabled"]
+          .filter(field => body[field] !== undefined).map(field => [field, nextConfig[field]])),
+        ...(remoteAckRequested ? {
+          remote_ack_token: nextConfig.remote_ack_token,
+          remote_ack_requested_at: nextConfig.remote_ack_requested_at,
+          remote_ack_requested_by: nextConfig.remote_ack_requested_by,
+        } : {}),
       },
       config_version: Number(device.config_version || 0) + 1,
       updated_at: new Date().toISOString(),
@@ -309,14 +272,7 @@ export async function POST(request, context) {
       payload.location = sanitizeText(body.location, "Localização por definir");
     }
 
-    const { data: updated, error: updateError } = await supabase
-      .from("devices")
-      .update(payload)
-      .eq("device_id", deviceId)
-      .select("device_id, name, location, config, config_version, updated_at")
-      .single();
-
-    if (updateError) throw updateError;
+    const updated = await updateDeviceSafely(supabase, device, payload);
 
     return Response.json({
       message: remoteAckRequested

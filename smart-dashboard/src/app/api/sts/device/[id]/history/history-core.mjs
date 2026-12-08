@@ -27,7 +27,8 @@ export function buildCoreHistoryRows(sensorRows = []) {
   for (const row of sensorRows || []) {
     const timestamp = timestampOf(row);
     if (timestamp === null) continue;
-    if (!["ambient_temperature", "ambient_humidity"].includes(row.sensor_key)) continue;
+    if (row.is_primary === false) continue;
+    if (row.is_primary !== true && !["ambient_temperature", "ambient_humidity"].includes(row.sensor_key)) continue;
 
     const batchKey = row.ingestion_batch_id || `recorded_at:${row.recorded_at}`;
     const current = batches.get(batchKey) || {
@@ -39,6 +40,7 @@ export function buildCoreHistoryRows(sensorRows = []) {
       temperature_quality: "missing",
       humidity_quality: "missing",
       sensor_semantics_source: "normalized_ambient",
+      sensor_semantics_version: row.sensor_semantics_version ?? null,
     };
 
     const receivedAt = new Date(row.received_at || "").getTime();
@@ -47,7 +49,7 @@ export function buildCoreHistoryRows(sensorRows = []) {
       current.sample_age_s = Math.max(current.sample_age_s || 0, sampleAge);
     }
 
-    if (row.sensor_key === "ambient_temperature") {
+    if (row.sensor_key.endsWith("_temperature")) {
       current.temperature = usableMeasurement(row);
       current.temperature_quality = row.quality || "unknown";
       current.temperature_sensor_id = row.sensor_id || null;
@@ -69,25 +71,18 @@ export function buildCoreHistoryRows(sensorRows = []) {
  * Legacy-only points are retained for history created before Core ingestion.
  */
 export function mergeCoreAndLegacyHistory(coreRows = [], legacyRows = []) {
-  const byTimestamp = new Map();
-
-  for (const row of legacyRows || []) {
-    const timestamp = Number.isFinite(row?.timestamp) ? row.timestamp : timestampOf(row);
-    if (timestamp === null) continue;
-    byTimestamp.set(timestamp, { ...row, timestamp });
+  const legacy = legacyRows.map(row => ({ ...row, timestamp: row.timestamp ?? timestampOf(row) }))
+    .filter(row => row.timestamp !== null);
+  const used = new Set();
+  const seenBatches = new Set();
+  const output = [];
+  for (const row of coreRows) {
+    const timestamp = row.timestamp ?? timestampOf(row);
+    if (timestamp === null || (row.ingestion_batch_id && seenBatches.has(row.ingestion_batch_id))) continue;
+    if (row.ingestion_batch_id) seenBatches.add(row.ingestion_batch_id);
+    const index = legacy.findIndex((item, i) => !used.has(i) && item.timestamp === timestamp);
+    if (index >= 0) used.add(index);
+    output.push({ ...(legacy[index] || {}), ...row, timestamp });
   }
-
-  for (const row of coreRows || []) {
-    const timestamp = Number.isFinite(row?.timestamp) ? row.timestamp : timestampOf(row);
-    if (timestamp === null) continue;
-    const legacy = byTimestamp.get(timestamp) || {};
-    byTimestamp.set(timestamp, {
-      ...legacy,
-      ...row,
-      created_at: row.created_at || legacy.created_at,
-      timestamp,
-    });
-  }
-
-  return [...byTimestamp.values()].sort((a, b) => a.timestamp - b.timestamp);
+  return [...output, ...legacy.filter((_, i) => !used.has(i))].sort((a,b) => a.timestamp-b.timestamp);
 }
