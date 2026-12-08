@@ -1,4 +1,3 @@
-import { requireDeviceAccess } from "@/lib/core-access";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
@@ -24,6 +23,49 @@ async function getDeviceIdFromRequest(request, context) {
   return null;
 }
 
+async function requireDeviceAccess(supabase, deviceId) {
+  const {
+    data: { user },
+    error: userError,
+  } = await supabase.auth.getUser();
+
+  if (userError || !user) {
+    return { ok: false, status: 401, error: "Sessão inválida ou expirada." };
+  }
+
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("id, role, is_active")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  if (profileError) {
+    return { ok: false, status: 500, error: "Erro ao validar perfil." };
+  }
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, status: 403, error: "Utilizador sem acesso ativo." };
+  }
+
+  if (profile.role === "super_admin") return { ok: true };
+
+  const { data: access, error: accessError } = await supabase
+    .from("device_access")
+    .select("can_view")
+    .eq("user_id", user.id)
+    .eq("device_id", deviceId)
+    .maybeSingle();
+
+  if (accessError) {
+    return { ok: false, status: 500, error: "Erro ao validar acesso." };
+  }
+
+  if (!access?.can_view) {
+    return { ok: false, status: 403, error: "Sem permissão para este dispositivo." };
+  }
+
+  return { ok: true };
+}
 
 export async function GET(request, context) {
   try {

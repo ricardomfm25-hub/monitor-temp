@@ -1,4 +1,3 @@
-import { requireDeviceAccess } from "@/lib/core-access";
 import { createClient } from "@/utils/supabase/server";
 import {
   buildCoreHistoryRows,
@@ -13,6 +12,49 @@ async function getDeviceId(context) {
   return params?.id ? decodeURIComponent(params.id) : null;
 }
 
+async function requireDeviceAccess(supabase, deviceId) {
+  const {
+    data: { user },
+    error: userError,
+  } = await supabase.auth.getUser();
+
+  if (userError || !user) {
+    return { ok: false, status: 401, error: "Sessão inválida ou expirada." };
+  }
+
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("id, role, is_active")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  if (profileError) {
+    return { ok: false, status: 500, error: "Erro ao validar perfil." };
+  }
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, status: 403, error: "Utilizador sem acesso ativo." };
+  }
+
+  if (profile.role === "super_admin") return { ok: true };
+
+  const { data: access, error: accessError } = await supabase
+    .from("device_access")
+    .select("can_view")
+    .eq("user_id", user.id)
+    .eq("device_id", deviceId)
+    .maybeSingle();
+
+  if (accessError) {
+    return { ok: false, status: 500, error: "Erro ao validar acesso." };
+  }
+
+  if (!access?.can_view) {
+    return { ok: false, status: 403, error: "Sem permissão para este dispositivo." };
+  }
+
+  return { ok: true };
+}
 
 function toBoolean(value) {
   if (typeof value === "boolean") return value;
@@ -81,12 +123,12 @@ async function fetchNormalizedAmbientHistory(supabase, deviceId, request) {
   for (let from = 0; from < maxRows; from += pageSize) {
     const to = Math.min(from + pageSize, maxRows) - 1;
     let query = supabase
-      .from("sts_primary_readings")
+      .from("sensor_readings_context")
       .select(
-        "ingestion_batch_id,recorded_at,received_at,sensor_id,sensor_key,value_numeric,quality,is_primary,sensor_semantics_version"
+        "ingestion_batch_id,recorded_at,received_at,sensor_id,sensor_key,value_numeric,quality"
       )
       .eq("device_code", deviceId)
-      .eq("is_primary", true)
+      .in("sensor_key", ["ambient_temperature", "ambient_humidity"])
       .order("recorded_at", { ascending })
       .order("sensor_key", { ascending: true })
       .range(from, to);
@@ -113,6 +155,21 @@ async function fetchNormalizedAmbientHistory(supabase, deviceId, request) {
   return { available: true, rows };
 }
 
+async function fetchSensorSemantics(supabase, deviceId) {
+  const { data, error } = await supabase
+    .from("devices")
+    .select("config")
+    .eq("device_id", deviceId)
+    .maybeSingle();
+  if (error) throw error;
+  const version = Number(data?.config?.sensor_semantics_version || 1);
+  const sinceMs = new Date(data?.config?.sensor_semantics_v2_since || "").getTime();
+  return {
+    version,
+    sinceMs: Number.isFinite(sinceMs) ? sinceMs : null,
+  };
+}
+
 export async function GET(request, context) {
   const supabase = await createClient();
   const deviceId = await getDeviceId(context);
@@ -127,23 +184,31 @@ export async function GET(request, context) {
   }
 
   try {
-    const [data, normalizedAmbient] = await Promise.all([
+    const [data, normalizedAmbient, semantics] = await Promise.all([
       fetchHistoryRows(supabase, deviceId, request),
       fetchNormalizedAmbientHistory(supabase, deviceId, request),
+      fetchSensorSemantics(supabase, deviceId),
     ]);
 
     const legacyHistory = (data || [])
       .map((row) => {
         const timestamp = new Date(row.created_at).getTime();
+        const legacyMainIsUnambiguous =
+          semantics.version < 2 ||
+          (semantics.sinceMs !== null && timestamp >= semantics.sinceMs);
         return {
         created_at: row.created_at,
         timestamp,
         temperature:
-          row.temperature === null || row.temperature === undefined
+          !legacyMainIsUnambiguous
+            ? null
+            : row.temperature === null || row.temperature === undefined
             ? null
             : Number(row.temperature),
         humidity:
-          row.humidity === null || row.humidity === undefined
+          !legacyMainIsUnambiguous
+            ? null
+            : row.humidity === null || row.humidity === undefined
             ? null
             : Number(row.humidity),
         exterior_temperature:

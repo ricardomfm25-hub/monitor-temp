@@ -1,4 +1,3 @@
-import { requireDeviceAccess } from "@/lib/core-access";
 import { createClient } from "@/utils/supabase/server";
 import {
   evaluateCommunicationHealth,
@@ -124,7 +123,7 @@ function getStatus({ online, temperature, humidity, config }) {
   const temp = parseNumber(temperature);
   const hum = parseNumber(humidity);
 
-  if (temp === null || hum === null) return "sensor_fail";
+  if (temp === null || hum === null) return "normal";
 
   const tempCritical =
     temp > config.temp_high_c + 2 || temp < config.temp_low_c - 2;
@@ -152,6 +151,51 @@ async function getDeviceId(context) {
   return params?.id ? decodeURIComponent(params.id) : null;
 }
 
+async function requireDeviceAccess(supabase, deviceId) {
+  const {
+    data: { user },
+    error: userError,
+  } = await supabase.auth.getUser();
+
+  if (userError || !user) {
+    return { ok: false, status: 401, error: "Sessão inválida ou expirada." };
+  }
+
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("id, role, is_active")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  if (profileError) {
+    return { ok: false, status: 500, error: "Erro ao validar perfil." };
+  }
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, status: 403, error: "Utilizador sem acesso ativo." };
+  }
+
+  if (profile.role === "super_admin") {
+    return { ok: true, user, profile, canEdit: true };
+  }
+
+  const { data: access, error: accessError } = await supabase
+    .from("device_access")
+    .select("can_view, can_edit")
+    .eq("user_id", user.id)
+    .eq("device_id", deviceId)
+    .maybeSingle();
+
+  if (accessError) {
+    return { ok: false, status: 500, error: "Erro ao validar acesso." };
+  }
+
+  if (!access?.can_view) {
+    return { ok: false, status: 403, error: "Sem permissão para este dispositivo." };
+  }
+
+  return { ok: true, user, profile, canEdit: Boolean(access.can_edit) };
+}
 
 function getDiagnostics(device, config, latestReading, latestIngestionBatch) {
   const diagnostics = {
@@ -231,8 +275,8 @@ function getDiagnostics(device, config, latestReading, latestIngestionBatch) {
 
 async function getLatestNormalizedEnvironment(supabase, deviceId) {
   const { data, error } = await supabase
-    .from("sts_primary_readings")
-    .select("recorded_at,ingestion_batch_id,sensor_key,value_numeric,quality,is_primary,sensor_semantics_version")
+    .from("sensor_readings_context")
+    .select("recorded_at,sensor_key,value_numeric,quality")
     .eq("device_code", deviceId)
     .in("sensor_key", [
       "ambient_temperature",
@@ -253,14 +297,13 @@ async function getLatestNormalizedEnvironment(supabase, deviceId) {
   const latestRecordedAt = data?.[0]?.recorded_at || null;
   if (!latestRecordedAt) return null;
 
-  const snapshot = { recorded_at: latestRecordedAt, sensor_semantics_version: data[0].sensor_semantics_version };
+  const snapshot = { recorded_at: latestRecordedAt };
   for (const row of data || []) {
-    if (row.ingestion_batch_id !== data[0].ingestion_batch_id) continue;
+    if (row.recorded_at !== latestRecordedAt) continue;
     snapshot[row.sensor_key] =
       row.quality === "missing" || row.quality === "invalid"
         ? null
         : parseNumber(row.value_numeric);
-    if (row.is_primary) snapshot[row.sensor_key.endsWith("_temperature") ? "primary_temperature" : "primary_humidity"] = snapshot[row.sensor_key];
   }
   return snapshot;
 }
@@ -383,13 +426,13 @@ export async function GET(_request, context) {
     const useReadingSnapshot = latestReadingIsNewer && !normalizedIsCurrent;
     const temperature =
       normalizedIsCurrent
-        ? parseNumber(normalizedEnvironment?.primary_temperature)
+        ? parseNumber(normalizedEnvironment?.ambient_temperature) ?? parseNumber(device.last_temperature)
         : latestReadingIsNewer
         ? parseNumber(latestReading?.temperature) ?? parseNumber(device.last_temperature)
         : parseNumber(device.last_temperature) ?? parseNumber(latestReading?.temperature);
     const humidity =
       normalizedIsCurrent
-        ? parseNumber(normalizedEnvironment?.primary_humidity)
+        ? parseNumber(normalizedEnvironment?.ambient_humidity) ?? parseNumber(device.last_humidity)
         : latestReadingIsNewer
         ? parseNumber(latestReading?.humidity) ?? parseNumber(device.last_humidity)
         : parseNumber(device.last_humidity) ?? parseNumber(latestReading?.humidity);
@@ -433,7 +476,7 @@ export async function GET(_request, context) {
       humidity,
       last_temperature: temperature,
       last_humidity: humidity,
-      sensor_semantics_version: normalizedIsCurrent ? normalizedEnvironment.sensor_semantics_version : Number(config?.sensor_semantics_version || 1),
+      sensor_semantics_version: Number(config?.sensor_semantics_version || 1),
       internal_temperature:
         (normalizedIsCurrent
           ? parseNumber(normalizedEnvironment?.interior_temperature)

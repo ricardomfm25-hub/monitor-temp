@@ -1,5 +1,4 @@
 ﻿"use client";
-import { updateDeviceSafely } from "@/lib/core-write";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -1017,14 +1016,22 @@ export default function AdminPage() {
         client_can_edit_technical: Boolean(deviceForm.client_can_edit_technical),
       };
 
-      const data = await updateDeviceSafely(supabase,
-        { ...selectedDeviceData, device_id: targetDeviceId }, {
+      const { data, error } = await supabase
+        .from("devices")
+        .update({
           name: deviceForm.name.trim(),
           location: deviceForm.location.trim(),
           config: newConfig,
           config_version: Number(selectedDeviceData.config_version || 0) + 1,
           updated_at: new Date().toISOString(),
-        });
+        })
+        .eq("device_id", targetDeviceId)
+        .select("*")
+        .single();
+
+      if (error || !data) {
+        throw error || new Error("Erro ao guardar dispositivo.");
+      }
 
       setDevices((prev) =>
         prev.map((item) =>
@@ -1125,7 +1132,6 @@ export default function AdminPage() {
       const rpcUnavailable =
         rpcError && ["42883", "PGRST202", "PGRST204"].includes(String(rpcError.code || ""));
       if (rpcError && !rpcUnavailable) throw rpcError;
-      if (rpcUnavailable) throw new Error("A migração Core de manutenção é necessária.");
 
       if (!rpcError) {
         const { data: refreshed, error: refreshError } = await supabase
