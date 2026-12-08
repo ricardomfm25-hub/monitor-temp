@@ -59,6 +59,11 @@ const DEFAULT_DEVICE_ID = "SmartTempSystems_01";
 // Realtime trata as atualizações normais; o polling é apenas uma rede de segurança.
 const AUTO_REFRESH_MS = 60000;
 const MAX_HISTORY_HOURS = 24 * 7;
+// First paint loads 24 h; the next refresh backfills 7 days; later refreshes
+// only fetch the last INCREMENTAL_HISTORY_HOURS and merge them in.
+const INITIAL_HISTORY_HOURS = 24;
+const INCREMENTAL_HISTORY_HOURS = 1;
+const API_TIMEOUT_MS = 25000;
 const LANGUAGE_STORAGE_KEY = "sts_dashboard_language";
 const THEME_STORAGE_KEY = "sts_dashboard_theme";
 const STS_PRODUCT = {
@@ -4276,17 +4281,50 @@ function DeviceSyncScreen({
   );
 }
 
-async function fetchJsonOrThrow(url, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    cache: "no-store",
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
-  });
+function readingMergeKey(item) {
+  return `${item.timestamp}|${item.telemetry_seq ?? ""}`;
+}
 
-  const raw = await response.text();
+// Merge a short, recent history window into the readings already loaded,
+// replacing duplicates and dropping anything older than maxHours.
+function mergeIncrementalReadings(previous, recent, maxHours) {
+  const cutoff = Date.now() - maxHours * 60 * 60 * 1000;
+  const byKey = new Map();
+  for (const item of previous || []) {
+    if (item.timestamp >= cutoff) byKey.set(readingMergeKey(item), item);
+  }
+  for (const item of recent || []) {
+    if (item.timestamp >= cutoff) byKey.set(readingMergeKey(item), item);
+  }
+  return [...byKey.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function fetchJsonOrThrow(url, options = {}) {
+  const { timeoutMs = API_TIMEOUT_MS, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response;
+  let raw;
+  try {
+    response = await fetch(url, {
+      ...fetchOptions,
+      signal: fetchOptions.signal || controller.signal,
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        ...(fetchOptions.headers || {}),
+      },
+    });
+    raw = await response.text();
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw new Error("O servidor demorou demasiado a responder. Tenta de novo.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 
   let payload = null;
   try {
@@ -4385,6 +4423,9 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
   const requestInFlightRef = useRef(false);
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  // Which device and how many hours of history are already in `readings`.
+  const historyCoverageRef = useRef({ deviceId: null, hours: 0 });
+  const readingsRef = useRef([]);
   const preferencesHydratedProfileRef = useRef(null);
 
   const isSuperAdmin = profile?.role === "super_admin";
@@ -4627,6 +4668,29 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
         const safeDevices = devicesData || [];
         const nextSelectedDeviceId = getBestInitialDeviceId(safeDevices, selectedDeviceId);
 
+        const coverage = historyCoverageRef.current;
+        const sameHistoryDevice = coverage.deviceId === nextSelectedDeviceId;
+        const historyMode = !sameHistoryDevice
+          ? "initial"
+          : coverage.hours >= MAX_HISTORY_HOURS
+            ? "incremental"
+            : "backfill";
+        // Incremental window covers the time since the last successful fetch
+        // (plus the base window), so a sleeping tab never leaves a gap.
+        const hoursSinceLastFetch = coverage.fetchedAt
+          ? Math.ceil((Date.now() - coverage.fetchedAt) / (60 * 60 * 1000))
+          : MAX_HISTORY_HOURS;
+        const historyHours =
+          historyMode === "initial"
+            ? INITIAL_HISTORY_HOURS
+            : historyMode === "backfill"
+              ? MAX_HISTORY_HOURS
+              : Math.min(
+                  MAX_HISTORY_HOURS,
+                  INCREMENTAL_HISTORY_HOURS + hoursSinceLastFetch
+                );
+
+        const historyFetchStartedAt = Date.now();
         const [deviceResponse, overviewData, historyRows, alertsRows, globalAlertRows] = await Promise.all([
           nextSelectedDeviceId
             ? supabase
@@ -4646,7 +4710,7 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
 
           nextSelectedDeviceId
             ? fetchJsonOrThrow(
-                `/api/sts/device/${nextSelectedDeviceId}/history?hours=${MAX_HISTORY_HOURS}&limit=25000`
+                `/api/sts/device/${nextSelectedDeviceId}/history?hours=${historyHours}&limit=25000`
               )
             : Promise.resolve([]),
 
@@ -4793,7 +4857,7 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
             }
           : null;
 
-        const readingsData = (historyRows || [])
+        const fetchedReadings = (historyRows || [])
           .map((item) => {
             const timestamp = new Date(item.created_at).getTime();
 
@@ -4810,6 +4874,11 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
             };
           })
           .filter((item) => Number.isFinite(item.timestamp));
+
+        const readingsData =
+          historyMode === "incremental"
+            ? mergeIncrementalReadings(readingsRef.current, fetchedReadings, MAX_HISTORY_HOURS)
+            : fetchedReadings;
 
         if (deviceData && readingsData.length) {
           const latestHistoryReading = [...readingsData].sort(
@@ -4865,6 +4934,12 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
         );
         setDevice(deviceData);
         setDeviceOverview(overviewData || null);
+        readingsRef.current = readingsData;
+        historyCoverageRef.current = {
+          deviceId: nextSelectedDeviceId,
+          hours: Math.max(sameHistoryDevice ? coverage.hours : 0, historyHours),
+          fetchedAt: historyFetchStartedAt,
+        };
         setReadings(readingsData);
         setAlerts(alertsData);
         setGlobalAlerts(mergeAlertEvents(globalAlertRows, []));
@@ -5934,6 +6009,8 @@ function downloadPdfReport() {
           setDevice(null);
           setDeviceOverview(null);
           setReadings([]);
+          readingsRef.current = [];
+          historyCoverageRef.current = { deviceId: null, hours: 0 };
           setAlerts([]);
           setLoadState("loaded");
           setLastRefreshError("");
@@ -6204,6 +6281,8 @@ function downloadPdfReport() {
                 setDevice(null);
                 setDeviceOverview(null);
                 setReadings([]);
+                readingsRef.current = [];
+                historyCoverageRef.current = { deviceId: null, hours: 0 };
                 setAlerts([]);
                 setActiveDeviceSection("overview");
                 setLoadState("loaded");

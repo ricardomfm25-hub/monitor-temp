@@ -273,8 +273,22 @@ function getDiagnostics(device, config, latestReading, latestIngestionBatch) {
   };
 }
 
-async function getLatestNormalizedEnvironment(supabase, deviceId) {
-  const { data, error } = await supabase
+// Only look this far back from the device's last contact. Without a bound the
+// view joins every reading of the device to return 12 rows (up to 7.5 s cold,
+// over the 8 s statement timeout). Nothing found -> caller falls back to the
+// legacy readings values, as it already does when the view is missing.
+const NORMALIZED_LOOKBACK_MS = 6 * 60 * 60 * 1000;
+
+function normalizedLookbackStartIso(device) {
+  const anchors = [device?.last_contact_at, device?.last_seen]
+    .map((value) => (value ? new Date(value).getTime() : NaN))
+    .filter(Number.isFinite);
+  if (!anchors.length) return null;
+  return new Date(Math.max(...anchors) - NORMALIZED_LOOKBACK_MS).toISOString();
+}
+
+async function getLatestNormalizedEnvironment(supabase, deviceId, sinceIso = null) {
+  let query = supabase
     .from("sensor_readings_context")
     .select("recorded_at,sensor_key,value_numeric,quality")
     .eq("device_code", deviceId)
@@ -283,7 +297,9 @@ async function getLatestNormalizedEnvironment(supabase, deviceId) {
       "ambient_humidity",
       "interior_temperature",
       "interior_humidity",
-    ])
+    ]);
+  if (sinceIso) query = query.gte("recorded_at", sinceIso);
+  const { data, error } = await query
     .order("recorded_at", { ascending: false })
     .limit(12);
 
@@ -376,7 +392,7 @@ export async function GET(_request, context) {
         .order("received_at", { ascending: false })
         .limit(1)
         .maybeSingle(),
-      getLatestNormalizedEnvironment(supabase, deviceId),
+      getLatestNormalizedEnvironment(supabase, deviceId, normalizedLookbackStartIso(device)),
     ]);
 
     if (latestError) throw latestError;
