@@ -226,9 +226,7 @@ export async function GET(request, context) {
           row.offline_captured === null || row.offline_captured === undefined
             ? null
             : toBoolean(row.offline_captured),
-        sensor_semantics_source: legacyMainIsUnambiguous
-            ? "legacy_main"
-            : "ambiguous_legacy_hidden",
+        sensor_semantics_source: "legacy_main",
       };
       })
       .filter((row) => Number.isFinite(row.timestamp));
