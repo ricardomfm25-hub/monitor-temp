@@ -11,8 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Call weekly report endpoint
+        # Fails the run on any HTTP error (401, 500, 502 = some e-mail failed).
+        # The response holds counts only: this log is visible on GitHub.
+        # From Fase 4 on, the Live Core requires the service token here
+        # (STS_SERVICE_API_TOKEN), not the device token.
         run: |
-          curl -sS -X POST "https://monitor-temp.onrender.com/api/weekly-report" \
+          curl -sS --fail-with-body --max-time 120 -X POST "https://monitor-temp.onrender.com/api/weekly-report" \
             -H "Authorization: ${{ secrets.API_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d "{}"

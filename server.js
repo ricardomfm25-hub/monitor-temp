@@ -2605,36 +2605,6 @@ async function getDeviceAlertRecipients(deviceId, alertType = "general") {
   );
 }
 
-async function getWeeklyReportRecipients() {
-  const { data, error } = await supabase
-    .from("device_alert_recipients")
-    .select("email, name")
-    .eq("is_active", true);
-
-  if (error) {
-    console.error("Erro ao obter recipients do resumo semanal:", error);
-    return ALERT_TO_EMAIL ? [{ email: ALERT_TO_EMAIL }] : [];
-  }
-
-  const uniqueMap = new Map();
-
-  for (const row of data || []) {
-    const email = String(row.email || "").trim().toLowerCase();
-    if (!email) continue;
-    if (!uniqueMap.has(email)) {
-      uniqueMap.set(email, {
-        email,
-        name: String(row.name || "").trim() || undefined,
-      });
-    }
-  }
-
-  const recipients = Array.from(uniqueMap.values());
-  if (recipients.length > 0) return recipients;
-
-  return ALERT_TO_EMAIL ? [{ email: ALERT_TO_EMAIL }] : [];
-}
-
 async function sendEmail({ to, subject, htmlContent, attachment = [] }) {
   if (!BREVO_API_KEY || !ALERT_FROM_EMAIL) {
     console.warn("Brevo/email nao configurado. Email nao enviado.");
@@ -3576,289 +3546,64 @@ async function processRecoveryQueues() {
 }
 
 // -------------------- WEEKLY REPORT --------------------
-async function sendWeeklyReport() {
-  const sinceIso = new Date(
-    Date.now() - 7 * 24 * 60 * 60 * 1000
-  ).toISOString();
+// One e-mail per recipient, only with the devices that recipient is listed for
+// in device_alert_recipients. Aggregates are computed in the database, so the
+// whole week counts (the API returns at most 1000 raw rows).
+const loadWeeklyReport = () => import("./src/core/weekly-report.mjs");
+async function sendWeeklyReport({ dryRun = false, now = Date.now() } = {}) {
+  const { WEEK_MS, buildWeeklyReports, groupRecipients } = await loadWeeklyReport();
+  const until = new Date(now).toISOString();
+  const since = new Date(now - WEEK_MS).toISOString();
 
-  const [
-    { data: readings, error: readingsError },
-    { data: alerts, error: alertsError },
-    { data: devicesData, error: devicesError },
-  ] = await Promise.all([
-    supabase
-      .from("readings")
-      .select("device_id, temperature, humidity, created_at")
-      .gte("created_at", sinceIso)
-      .order("created_at", { ascending: true }),
-
-    supabase
-      .from("alerts")
-      .select("device_id,type,event,sent_at")
-      .gte("sent_at", sinceIso)
-      .order("sent_at", { ascending: true }),
-
-    supabase.from("devices").select("device_id,name,location"),
+  const [recipientRows, devicesResult, dailyResult, alertsResult] = await Promise.all([
+    supabase.from("device_alert_recipients").select("email, name, device_id, is_active").eq("is_active", true),
+    supabase.from("devices").select("device_id, name, location, status, last_seen, config"),
+    supabase.rpc("sts_weekly_report_daily", { p_since: since, p_until: until, p_tz: "Europe/Lisbon" }),
+    supabase.rpc("sts_weekly_report_alerts", { p_since: since, p_until: until }),
   ]);
-
-  if (readingsError) {
-    console.error("Erro no resumo semanal / readings:", readingsError);
-    throw readingsError;
-  }
-
-  if (alertsError) {
-    console.error("Erro no resumo semanal / alerts:", alertsError);
-    throw alertsError;
-  }
-
-  if (devicesError) {
-    console.error("Erro no resumo semanal / devices:", devicesError);
-    throw devicesError;
-  }
-
-  if (!readings || readings.length === 0) return;
-
-  const recipients = await getWeeklyReportRecipients();
-  if (!recipients.length) {
-    console.warn("Sem recipients para resumo semanal.");
-    return;
-  }
-
-  const deviceMetaMap = new Map(
-    (devicesData || []).map((d) => [
-      d.device_id,
-      {
-        name: d.name || d.device_id,
-        location: d.location || "Localização por definir",
-      },
-    ])
-  );
-
-  const perDeviceDaily = {};
-  const perDeviceWeekly = {};
-  const alertCounters = {};
-
-  for (const row of readings) {
-    const temp = toOptionalNumber(row.temperature);
-    const hum = toOptionalNumber(row.humidity);
-    const d = new Date(row.created_at);
-    const dayKey = d.toLocaleDateString("pt-PT", {
-      timeZone: "Europe/Lisbon",
-      day: "2-digit",
-      month: "2-digit",
-      year: "2-digit",
-    });
-
-    if (!perDeviceDaily[row.device_id]) perDeviceDaily[row.device_id] = {};
-    if (!perDeviceWeekly[row.device_id]) {
-      perDeviceWeekly[row.device_id] = {
-        tempSum: 0,
-        tempCount: 0,
-        humSum: 0,
-        humCount: 0,
-        tempMin: null,
-        tempMax: null,
-        humMin: null,
-        humMax: null,
-        readingsCount: 0,
-      };
-    }
-
-    if (!perDeviceDaily[row.device_id][dayKey]) {
-      perDeviceDaily[row.device_id][dayKey] = {
-        tempSum: 0,
-        tempCount: 0,
-        humSum: 0,
-        humCount: 0,
-        tempMin: null,
-        tempMax: null,
-        humMin: null,
-        humMax: null,
-        readingsCount: 0,
-      };
-    }
-
-    const daily = perDeviceDaily[row.device_id][dayKey];
-    const weekly = perDeviceWeekly[row.device_id];
-
-    if (Number.isFinite(temp)) {
-      daily.tempSum += temp;
-      daily.tempCount += 1;
-      daily.tempMin = daily.tempMin === null ? temp : Math.min(daily.tempMin, temp);
-      daily.tempMax = daily.tempMax === null ? temp : Math.max(daily.tempMax, temp);
-
-      weekly.tempSum += temp;
-      weekly.tempCount += 1;
-      weekly.tempMin = weekly.tempMin === null ? temp : Math.min(weekly.tempMin, temp);
-      weekly.tempMax = weekly.tempMax === null ? temp : Math.max(weekly.tempMax, temp);
-    }
-
-    if (Number.isFinite(hum)) {
-      daily.humSum += hum;
-      daily.humCount += 1;
-      daily.humMin = daily.humMin === null ? hum : Math.min(daily.humMin, hum);
-      daily.humMax = daily.humMax === null ? hum : Math.max(daily.humMax, hum);
-
-      weekly.humSum += hum;
-      weekly.humCount += 1;
-      weekly.humMin = weekly.humMin === null ? hum : Math.min(weekly.humMin, hum);
-      weekly.humMax = weekly.humMax === null ? hum : Math.max(weekly.humMax, hum);
-    }
-
-    daily.readingsCount += 1;
-    weekly.readingsCount += 1;
-  }
-
-  for (const row of alerts || []) {
-    if (!alertCounters[row.device_id]) {
-      alertCounters[row.device_id] = {
-        temperature_triggered: 0,
-        temperature_resolved: 0,
-        humidity_triggered: 0,
-        humidity_resolved: 0,
-        offline_triggered: 0,
-        offline_resolved: 0,
-      };
-    }
-
-    const key = `${row.type}_${row.event}`;
-    if (key in alertCounters[row.device_id]) {
-      alertCounters[row.device_id][key] += 1;
+  for (const [label, result] of [["recipients", recipientRows], ["devices", devicesResult], ["daily", dailyResult], ["alerts", alertsResult]]) {
+    if (result.error) {
+      console.error(`Erro no resumo semanal / ${label}:`, result.error);
+      throw result.error;
     }
   }
 
-  let html = `
-    <div style="font-family:Arial,sans-serif;background:#f8fafc;padding:24px;">
-      <div style="max-width:900px;margin:0 auto;">
-        <div style="background:#0f172a;color:#ffffff;padding:22px 24px;border-radius:18px 18px 0 0;">
-          <h2 style="margin:0;font-size:24px;">Resumo Semanal SmartTempSystems</h2>
-          <p style="margin:8px 0 0 0;font-size:14px;color:#cbd5e1;">
-            Inclui mínimos, máximos, médias semanais e indicadores de alerta.
-          </p>
-        </div>
-        <div style="background:#ffffff;border:1px solid #e2e8f0;border-top:none;border-radius:0 0 18px 18px;padding:24px;">
-  `;
-
-  for (const deviceId of Object.keys(perDeviceWeekly)) {
-    const meta = deviceMetaMap.get(deviceId) || {
-      name: deviceId,
-      location: "Localização por definir",
-    };
-
-    const weekly = perDeviceWeekly[deviceId];
-    const counts = alertCounters[deviceId] || {
-      temperature_triggered: 0,
-      temperature_resolved: 0,
-      humidity_triggered: 0,
-      humidity_resolved: 0,
-      offline_triggered: 0,
-      offline_resolved: 0,
-    };
-
-    const avgTemp = weekly.tempCount > 0 ? weekly.tempSum / weekly.tempCount : null;
-    const avgHum = weekly.humCount > 0 ? weekly.humSum / weekly.humCount : null;
-
-    html += `
-      <div style="margin-bottom:34px;">
-        <h3 style="margin:0 0 8px 0;color:#0f172a;font-size:20px;">${escapeHtml(
-          meta.name
-        )}</h3>
-        <p style="margin:0 0 18px 0;color:#64748b;font-size:14px;">
-          Device ID: ${escapeHtml(deviceId)} · Localização: ${escapeHtml(
-      meta.location
-    )}
-        </p>
-
-        <table style="width:100%;border-collapse:collapse;margin-bottom:18px;">
-          <tr>
-            <th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;">Indicador</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Valor</th>
-          </tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Leituras da semana</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${weekly.readingsCount}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Temperatura mínima</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            weekly.tempMin !== null ? `${formatNumber(weekly.tempMin, 1)} °C` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Temperatura máxima</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            weekly.tempMax !== null ? `${formatNumber(weekly.tempMax, 1)} °C` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Temperatura média</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            avgTemp !== null ? `${formatNumber(avgTemp, 1)} °C` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Humidade mínima</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            weekly.humMin !== null ? `${formatNumber(weekly.humMin, 0)} %` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Humidade máxima</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            weekly.humMax !== null ? `${formatNumber(weekly.humMax, 0)} %` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Humidade média</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            avgHum !== null ? `${formatNumber(avgHum, 0)} %` : "-"
-          }</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Alertas temperatura</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.temperature_triggered}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Recuperações temperatura</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.temperature_resolved}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Alertas humidade</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.humidity_triggered}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Recuperações humidade</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.humidity_resolved}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Alertas offline</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.offline_triggered}</td></tr>
-          <tr><td style="padding:8px;border-bottom:1px solid #f1f5f9;">Recuperações online</td><td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${counts.offline_resolved}</td></tr>
-        </table>
-
-        <table style="width:100%;border-collapse:collapse;">
-          <tr>
-            <th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;">Dia</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Temp. mín</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Temp. máx</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Temp. média</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Hum. mín</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Hum. máx</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Hum. média</th>
-            <th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;">Leituras</th>
-          </tr>
-    `;
-
-    for (const day of Object.keys(perDeviceDaily[deviceId]).sort()) {
-      const d = perDeviceDaily[deviceId][day];
-      const dayAvgTemp = d.tempCount > 0 ? d.tempSum / d.tempCount : null;
-      const dayAvgHum = d.humCount > 0 ? d.humSum / d.humCount : null;
-
-      html += `
-        <tr>
-          <td style="padding:8px;border-bottom:1px solid #f1f5f9;">${escapeHtml(day)}</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            d.tempMin !== null ? `${formatNumber(d.tempMin, 1)} °C` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            d.tempMax !== null ? `${formatNumber(d.tempMax, 1)} °C` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            dayAvgTemp !== null ? `${formatNumber(dayAvgTemp, 1)} °C` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            d.humMin !== null ? `${formatNumber(d.humMin, 0)} %` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            d.humMax !== null ? `${formatNumber(d.humMax, 0)} %` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${
-            dayAvgHum !== null ? `${formatNumber(dayAvgHum, 0)} %` : "-"
-          }</td>
-          <td style="padding:8px;text-align:right;border-bottom:1px solid #f1f5f9;">${d.readingsCount}</td>
-        </tr>
-      `;
-    }
-
-    html += `</table></div>`;
-  }
-
-  html += `
-        </div>
-      </div>
-    </div>
-  `;
-
-  await sendEmail({
-    to: recipients,
-    subject: "Resumo Semanal SmartTempSystems",
-    htmlContent: html,
+  const recipients = groupRecipients(recipientRows.data);
+  const { reports, skipped } = buildWeeklyReports({
+    recipients,
+    devices: devicesResult.data,
+    daily: dailyResult.data,
+    alerts: alertsResult.data,
+    since,
+    until,
   });
+
+  const summary = {
+    since,
+    until,
+    dry_run: dryRun,
+    recipients: recipients.length,
+    reports: reports.length,
+    devices_with_attention: reports.reduce((n, r) => n + r.attention, 0),
+    sent: 0,
+    failed: 0,
+    skipped,
+  };
+  if (dryRun) {
+    summary.previews = reports.map((r) => ({ to: r.to, subject: r.subject, device_ids: r.deviceIds, html: r.html }));
+    return summary;
+  }
+
+  for (const report of reports) {
+    const result = await sendEmail({ to: report.to, subject: report.subject, htmlContent: report.html });
+    if (result?.ok) summary.sent += 1;
+    else {
+      summary.failed += 1;
+      summary.skipped.push({ reason: result?.reason || "send_failed" });
+    }
+  }
+  console.log("Resumo semanal:", { recipients: summary.recipients, sent: summary.sent, failed: summary.failed });
+  return summary;
 }
 
 // -------------------- ROOT --------------------
@@ -3879,17 +3624,21 @@ app.get("/api/core/health", (req, res) => {
 });
 
 // -------------------- WEEKLY REPORT --------------------
+// POST {dry_run: true} returns the e-mails without sending them (with HTML).
+// A real run returns counts only. 502 when any e-mail failed, so the scheduler
+// shows the failure instead of a green run.
 app.post("/api/weekly-report", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Não autorizado" });
   }
 
   try {
-    await sendWeeklyReport();
-    res.json({ message: "Resumo semanal enviado com sucesso" });
+    const summary = await sendWeeklyReport({ dryRun: req.body?.dry_run === true });
+    const status = summary.failed > 0 ? 502 : 200;
+    return res.status(status).json(summary);
   } catch (error) {
     console.error("Erro em /api/weekly-report:", error);
-    res.status(500).json({ error: "Erro ao enviar resumo semanal" });
+    return res.status(500).json({ error: "Erro ao preparar o resumo semanal" });
   }
 });
 
