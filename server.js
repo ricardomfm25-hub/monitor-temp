@@ -11,6 +11,7 @@ const {
 const { deriveDeviceStateSnapshot } = require("./src/core/device-state");
 const {
   METRICS,
+  numericOrNull,
   buildIdempotencyKey,
   buildMeasurementCandidates,
   classifyDelivery,
@@ -41,14 +42,17 @@ const {
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const API_TOKEN = process.env.API_TOKEN;
+const { credentialPolicy, authorizeService } = require("./src/core/credential-policy");
+const credentials = credentialPolicy(process.env);
+const API_TOKEN = credentials.legacyToken;
+const safeWrite = (...args) => import("./src/core/device-write.mjs").then(m => m.updateDeviceSafely(...args));
+const { measurementFingerprint, enqueueIngestion, persistLegacyReading, recoverDualWrite } = require("./src/core/ingestion-recovery");
+const CORE_DURABLE_INGESTION = process.env.STS_CORE_DURABLE_INGESTION === "true";
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const runtimeEnvironment = assertSafeRuntimeEnvironment(process.env);
-const ALLOW_LEGACY_DEVICE_API_TOKEN =
-  !runtimeEnvironment.staging ||
-  String(process.env.STS_ALLOW_LEGACY_DEVICE_API_TOKEN || "").toLowerCase() === "true";
+assertSafeRuntimeEnvironment(process.env);
+const ALLOW_LEGACY_DEVICE_API_TOKEN = credentials.allowLegacy;
 
 const missingRequiredEnv = [
   ["API_TOKEN", API_TOKEN],
@@ -152,13 +156,22 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 const authenticateDevice = createDeviceAuthenticator({
   legacyToken: API_TOKEN,
   allowLegacy: ALLOW_LEGACY_DEVICE_API_TOKEN,
+  async allowLegacyDevice(deviceId) {
+    const { data, error } = await supabase.from("devices").select("config,lifecycle_state")
+      .eq("device_id", deviceId).maybeSingle();
+    if (error) throw error;
+    return Boolean(data && data.config?.device_auth_mode !== "individual" &&
+      !["SUSPENDED", "RETIRED"].includes(data.lifecycle_state));
+  },
+  onUsageError() { incrementCoreMetric("device_auth.usage_write_failed"); },
   async findCredential({ deviceId, tokenHash }) {
     const { data: device, error: deviceError } = await supabase
       .from("devices")
-      .select("id")
+      .select("id,lifecycle_state")
       .eq("device_id", deviceId)
       .maybeSingle();
-    if (deviceError || !device) return null;
+    if (deviceError) throw deviceError;
+    if (!device || ["SUSPENDED", "RETIRED"].includes(device.lifecycle_state)) return null;
 
     const { data, error } = await supabase
       .from("device_credentials")
@@ -166,7 +179,7 @@ const authenticateDevice = createDeviceAuthenticator({
       .eq("device_id", device.id)
       .eq("secret_hash", tokenHash)
       .maybeSingle();
-    if (error) return null;
+    if (error) throw error;
     return data ? { ...data, active: data.status === "active" } : null;
   },
   async markCredentialUsed(credentialId, usedAt) {
@@ -184,14 +197,7 @@ function getAuthToken(req) {
 }
 
 function isAuthorized(req) {
-  const received = getAuthToken(req);
-  if (!received || !API_TOKEN) return false;
-  const receivedBuffer = Buffer.from(String(received), "utf8");
-  const expectedBuffer = Buffer.from(String(API_TOKEN), "utf8");
-  return (
-    receivedBuffer.length === expectedBuffer.length &&
-    crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
-  );
+  return authorizeService(credentials, getAuthToken(req));
 }
 
 function nowIso() {
@@ -245,9 +251,7 @@ function toNumberOrDefault(value, fallback) {
 }
 
 function toOptionalNumber(value) {
-  if (value === undefined || value === null || value === "") return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  return numericOrNull(value);
 }
 
 function toBoolean(value) {
@@ -779,6 +783,7 @@ async function persistNormalizedTelemetry({
   payload,
   recordedAt,
   componentHealth = null,
+  recoveryKey = null,
 }) {
   if (!deviceRow?.id) {
     return { stored: false, reason: "device_uuid_unavailable" };
@@ -795,7 +800,7 @@ async function persistNormalizedTelemetry({
       .update(JSON.stringify(rawPayload))
       .digest("hex");
     const receivedAt = nowIso();
-    const idempotencyKey = buildIdempotencyKey({
+    const idempotencyKey = recoveryKey || buildIdempotencyKey({
       deviceId: deviceRow.device_id || deviceRow.id,
       telemetrySeq: rawPayload.telemetry_seq,
       eventTime: recordedAt,
@@ -847,7 +852,7 @@ async function persistNormalizedTelemetry({
     if (batchError?.code === "23505") {
       let existingBatchQuery = supabase
         .from("ingestion_batches")
-        .select("id")
+        .select("id,raw_payload,recorded_at")
         .eq("device_id", deviceRow.id);
       existingBatchQuery = batchPayload.telemetry_seq !== null
         ? existingBatchQuery.eq("telemetry_seq", batchPayload.telemetry_seq)
@@ -855,6 +860,10 @@ async function persistNormalizedTelemetry({
       const existingBatch = await existingBatchQuery.maybeSingle();
       batch = existingBatch.data;
       batchError = existingBatch.error;
+      if (batch && measurementFingerprint(batch.raw_payload) !== measurementFingerprint(rawPayload)) {
+        return { stored: false, reason: "telemetry_identity_conflict" };
+      }
+      if (batch) recordedAt = batch.recorded_at;
     }
 
     if (batchError) {
@@ -892,6 +901,9 @@ async function persistNormalizedTelemetry({
       eventTime: recordedAt,
       ingestedAt: receivedAt,
     });
+    if (candidates.some(item => !sensorByKey.get(item.sensorKey))) {
+      return { stored: false, reason: "required_sensor_missing" };
+    }
     const normalizedRows = candidates
       .filter((item) => sensorByKey.get(item.sensorKey))
       .map((item) => ({
@@ -913,9 +925,11 @@ async function persistNormalizedTelemetry({
       }));
 
     if (normalizedRows.length) {
-      let { error: readingsError } = await supabase
-        .from("sensor_readings")
-        .insert(normalizedRows);
+      let readingsError = null;
+      for (const row of normalizedRows) {
+        const result = await supabase.from("sensor_readings").insert(row);
+        if (result.error && result.error.code !== "23505") { readingsError = result.error; break; }
+      }
       if (
         readingsError &&
         ["42703", "PGRST204", "23514"].includes(String(readingsError.code || ""))
@@ -942,10 +956,17 @@ async function persistNormalizedTelemetry({
       if (readingsError && readingsError.code !== "23505") throw readingsError;
     }
 
-    const parityMeasurements = normalizedRows.map((row) => ({
-      sensor_key: row.metadata.sensor_key,
+    const persisted = await supabase.from("sensor_readings")
+      .select("sensor_id,value_numeric,quality,recorded_at").eq("ingestion_batch_id", batch.id);
+    if (persisted.error) throw persisted.error;
+    const parityMeasurements = (persisted.data || []).map(row => ({
+      sensor_key: sensors.find(sensor => sensor.id === row.sensor_id)?.sensor_key,
       value_numeric: row.value_numeric,
     }));
+    const verified = normalizedRows.every(expected => (persisted.data || []).some(row =>
+      row.sensor_id === expected.sensor_id && row.value_numeric === expected.value_numeric &&
+      row.quality === expected.quality && Date.parse(row.recorded_at) === Date.parse(expected.recorded_at)));
+    if (!verified) return { stored: false, reason: "persisted_measurement_mismatch" };
     const parity = compareLegacyAndCore({
       legacy: rawPayload,
       measurements: parityMeasurements,
@@ -1420,6 +1441,7 @@ function formatFirmwareVersion(value) {
 }
 
 function getTemperatureAlertDirection(temperature, cfg) {
+  if (temperature === null) return { breached: false, side: "unknown", label: "sem dados", limit: null };
   if (temperature > cfg.temp_high_c) {
     return {
       breached: true,
@@ -1447,6 +1469,7 @@ function getTemperatureAlertDirection(temperature, cfg) {
 }
 
 function getHumidityAlertDirection(humidity, cfg) {
+  if (humidity === null) return { breached: false, side: "unknown", label: "sem dados", limit: null };
   if (humidity > cfg.hum_high) {
     return {
       breached: true,
@@ -2746,8 +2769,7 @@ async function insertAlertHistory({
     incrementCoreMetric("alerts.persist_failed", {
       code: String(error.code || "unknown"),
     });
-    console.error("Erro ao inserir histórico de alerta:", error);
-    return;
+    throw error;
   }
   incrementCoreMetric("alerts.persisted", { event: normalizedEvent });
 
@@ -3218,9 +3240,10 @@ async function sendAckConfirmedEmail({
 // -------------------- DEVICE CONFIG OWNERSHIP --------------------
 // devices.config mixes user settings (limits, hysteresis, intervals, buzzer),
 // written by the dashboard, with Core-owned keys (diagnostics, alert_state,
-// firmware_version, ...). Core must never write back a stale copy of the user
-// settings it read earlier, so it sends only the top-level keys it actually
-// changed and the database merges them atomically (config || patch).
+// firmware_version, ...). Core never writes back a stale copy of the user
+// settings: it sends only the top-level keys it changed and the database
+// merges them atomically (config || patch). User writes go through safeWrite,
+// which detects conflicting edits instead.
 function sameJsonValue(a, b) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
@@ -3268,23 +3291,15 @@ async function updateDeviceConfigAndStatus(
     .from("devices")
     .update(payload)
     .eq("device_id", deviceRow.device_id);
+  if (error) throw error;
 
-  if (error) {
-    console.error("Erro ao atualizar devices:", error);
-  }
-
-  // configPatch is a full config derived from deviceRow; only the keys Core
-  // changed relative to that row are merged, so user settings saved in the
-  // meantime are kept.
   if (configPatch) {
     const { error: configError } = await patchDeviceConfig(
       deviceRow.device_id,
       deviceRow.config,
       configPatch
     );
-    if (configError) {
-      console.error("Erro ao atualizar config do dispositivo:", configError);
-    }
+    if (configError) throw configError;
   }
 }
 
@@ -3297,6 +3312,8 @@ async function processTriggeredAndResolvedAlerts({
   const alertState = cfg.alert_state;
   const processNotification = notificationDecision({
     category: NOTIFICATION_CATEGORIES.PROCESS_ALARM,
+    severity: deriveColdOperationalStatus({ snapshot: resolveColdSensorSnapshot({
+      temperature: numericTemperature, humidity: numericHumidity }), limits: cfg }) === "alarm" ? "critical" : "warning",
     maintenance: cfg.maintenance,
   });
   const suppressProcessNotification = processNotification.suppress;
@@ -3370,7 +3387,7 @@ async function processTriggeredAndResolvedAlerts({
     }
   }
 
-  if (!tempInfo.breached && alertState.temp_active) {
+  if (numericTemperature !== null && !tempInfo.breached && alertState.temp_active) {
     if (!suppressProcessNotification) {
       await sendTemperatureResolvedEmail({
         device: deviceRow,
@@ -3453,7 +3470,7 @@ async function processTriggeredAndResolvedAlerts({
     }
   }
 
-  if (!humInfo.breached && alertState.hum_active) {
+  if (numericHumidity !== null && !humInfo.breached && alertState.hum_active) {
     if (!suppressProcessNotification) {
       await sendHumidityResolvedEmail({
         device: deviceRow,
@@ -3506,83 +3523,56 @@ async function processTriggeredAndResolvedAlerts({
   return nextAlertState;
 }
 
+async function transitionCommunication(device, offline) {
+  const { data, error } = await supabase.rpc("sts_transition_communication", {
+    p_code: device.device_id, p_offline: offline, p_expected_seen: device.last_seen || null,
+  });
+  if (error) throw error;
+  return data;
+}
 async function checkDevicesHealthAndSendOfflineAlerts() {
-  const { data: devices, error } = await supabase
-    .from("devices")
-    .select("*")
-    .order("device_id", { ascending: true });
-
-  if (error) {
-    console.error("Erro ao verificar saúde dos dispositivos:", error);
-    throw error;
-  }
-
-  let processed = 0;
+  const { data: devices, error } = await supabase.from("devices").select("*");
+  if (error) throw error;
   let offlineTriggered = 0;
-
-  for (const deviceRow of devices || []) {
-    processed += 1;
-
-    const cfg = getDeviceConfig(deviceRow);
-    const alertState = cfg.alert_state;
-    const lastSeenTs = deviceRow?.last_seen
-      ? new Date(deviceRow.last_seen).getTime()
-      : null;
-    const thresholdMs = getOfflineThresholdMs(
-      cfg.send_interval_s,
-      cfg.offline_alert_after_min
-    );
-    const isOffline = !lastSeenTs || Date.now() - lastSeenTs > thresholdMs;
-
-    if (!isOffline) continue;
-    if (alertState.offline_active) {
-      if (
-        !alertState.offline_last_sent_at &&
-        canSendByCooldown(alertState.offline_last_email_attempt_at)
-      ) {
-        const retryResult = await sendOfflineTriggeredEmail({ device: deviceRow, cfg });
-        const retryConfig = mergeAlertStateIntoConfig(deviceRow, {
-          ...buildEmailAlertStatePatch("offline", retryResult),
-        });
-
-        await updateDeviceConfigAndStatus(deviceRow, {
-          configPatch: retryConfig,
-          status: "OFFLINE",
-        });
-      }
-      continue;
-    }
-    if (!canSendByCooldown(alertState.offline_last_email_attempt_at)) continue;
-
-    const emailResult = await sendOfflineTriggeredEmail({ device: deviceRow, cfg });
-
-    await insertAlertHistory({
-      device_id: deviceRow.device_id,
-      type: "offline",
-      event: "triggered",
-      title: "Dispositivo offline",
-      message: `O dispositivo deixou de comunicar há mais de ${Math.round(
-        thresholdMs / 1000
-      )} segundos.`,
-      temperature: deviceRow?.last_temperature ?? null,
-      humidity: deviceRow?.last_humidity ?? null,
-    });
-
-    const nextConfig = mergeAlertStateIntoConfig(deviceRow, {
-      offline_active: true,
-      offline_last_sent_at: null,
-      ...buildEmailAlertStatePatch("offline", emailResult),
-    });
-
-    await updateDeviceConfigAndStatus(deviceRow, {
-      configPatch: nextConfig,
-      status: "OFFLINE",
-    });
-
-    offlineTriggered += 1;
+  for (const device of devices || []) {
+    if (["SUSPENDED", "RETIRED"].includes(device.lifecycle_state)) continue;
+    const cfg = getDeviceConfig(device);
+    const offline = !device.last_seen || Date.now() - Date.parse(device.last_seen) >
+      getOfflineThresholdMs(cfg.send_interval_s, cfg.offline_alert_after_min);
+    if (!offline) continue;
+    if (await transitionCommunication(device, true)) offlineTriggered++;
   }
-
-  return { processed, offlineTriggered };
+  await processRecoveryQueues();
+  return { processed: devices?.length || 0, offlineTriggered };
+}
+async function processRecoveryQueues() {
+  if (CORE_DURABLE_INGESTION) {
+    const pending = await supabase.from("core_ingestion_jobs").select("*").eq("state", "pending")
+      .lte("next_attempt_at", nowIso()).order("received_at").limit(20);
+    if (pending.error) throw pending.error;
+    for (const job of pending.data || []) {
+      const device = await supabase.from("devices").select("*").eq("id", job.device_id).single();
+      if (device.error) throw device.error;
+      await recoverDualWrite(supabase, job, () => persistNormalizedTelemetry({ deviceRow: device.data,
+        payload: job.raw_payload, recordedAt: job.recorded_at, componentHealth: job.component_health,
+        recoveryKey: job.idempotency_key }));
+    }
+  }
+  const claimed = await supabase.rpc("sts_claim_notifications");
+  if (claimed.error) throw claimed.error;
+  for (const job of claimed.data || []) {
+    const cfg = getDeviceConfig(job.snapshot);
+    const suppressed = notificationDecision({ category: NOTIFICATION_CATEGORIES.COMMUNICATION, maintenance: cfg.maintenance }).suppress;
+    const result = suppressed ? { ok: true } : job.kind === "offline"
+      ? await sendOfflineTriggeredEmail({ device: job.snapshot, cfg })
+      : await sendOnlineRecoveredEmail({ device: job.snapshot });
+    const update = await supabase.from("core_notification_jobs").update({
+      state: result.ok ? "sent" : "pending", lease_until: null,
+      last_error: result.ok ? null : result.reason,
+      next_attempt_at: new Date(Date.now() + Math.min(1800000, 30000 * job.attempts)).toISOString(),
+    }).eq("id", job.id).eq("lease_id", job.lease_id);
+    if (update.error) throw update.error;
+  }
 }
 
 // -------------------- WEEKLY REPORT --------------------
@@ -3649,8 +3639,8 @@ async function sendWeeklyReport() {
   const alertCounters = {};
 
   for (const row of readings) {
-    const temp = Number(row.temperature);
-    const hum = Number(row.humidity);
+    const temp = toOptionalNumber(row.temperature);
+    const hum = toOptionalNumber(row.humidity);
     const d = new Date(row.created_at);
     const dayKey = d.toLocaleDateString("pt-PT", {
       timeZone: "Europe/Lisbon",
@@ -3964,6 +3954,12 @@ app.post("/api/device/heartbeat", async (req, res) => {
       config: {},
       config_version: 1,
     };
+    if (existingDeviceRow?.config?.alert_state?.offline_active) {
+      await transitionCommunication(existingDeviceRow, false);
+      const fresh = await supabase.from("devices").select("*").eq("device_id", device_id).single();
+      if (fresh.error) throw fresh.error;
+      Object.assign(existingDeviceRow, fresh.data);
+    }
     const cfg = getDeviceConfig(baseDeviceRow);
     const currentNowIso = nowIso();
     const heartbeatReportsWifi =
@@ -4196,8 +4192,8 @@ app.post("/api/temperature", async (req, res) => {
       });
     }
 
-    const numericTemperature = Number(temperature);
-    const numericHumidity = Number(humidity);
+    const numericTemperature = toOptionalNumber(temperature);
+    const numericHumidity = toOptionalNumber(humidity);
     const numericExteriorTemperature = toOptionalNumber(exterior_temperature);
     const numericExteriorHumidity = toOptionalNumber(exterior_humidity);
     const numericInternalTemperature = toOptionalNumber(internal_temperature);
@@ -4215,8 +4211,8 @@ app.post("/api/temperature", async (req, res) => {
       numericInternalHumidity !== null;
 
     if (
-      !Number.isFinite(numericTemperature) ||
-      !Number.isFinite(numericHumidity)
+      (temperature !== null && numericTemperature === null) ||
+      (humidity !== null && numericHumidity === null)
     ) {
       return res
         .status(400)
@@ -4244,6 +4240,12 @@ app.post("/api/temperature", async (req, res) => {
         config_version: 1,
       };
 
+    if (existingDeviceRow?.config?.alert_state?.offline_active) {
+      await transitionCommunication(existingDeviceRow, false);
+      const fresh = await supabase.from("devices").select("*").eq("device_id", device_id).single();
+      if (fresh.error) throw fresh.error;
+      Object.assign(existingDeviceRow, fresh.data);
+    }
     const cfg = getDeviceConfig(baseDeviceRow);
     const receivedHardwareDiagnostics = normalizeHardwareDiagnostics(
       hardware_diagnostics,
@@ -4284,12 +4286,13 @@ app.post("/api/temperature", async (req, res) => {
       },
       cfg.communication_diagnostics
     );
-    const readingCreatedAt = getIncomingReadingCreatedAt(sample_age_s, sample_epoch);
+    let readingCreatedAt = getIncomingReadingCreatedAt(sample_age_s, sample_epoch);
     const readingPayload = {
       device_id,
       temperature: numericTemperature,
       humidity: numericHumidity,
       created_at: readingCreatedAt,
+      sensor_semantics_version: sensorSemanticsVersion,
       device_status: device_status || null,
       alarm_ack: toBoolean(alarm_ack),
       alarm_ack_count: toOptionalNumber(alarm_ack_count) || 0,
@@ -4346,6 +4349,11 @@ app.post("/api/temperature", async (req, res) => {
       wifi_reconnect_count: receivedCommunicationDiagnostics.wifi_reconnect_count,
       last_http_status: receivedCommunicationDiagnostics.last_http_status,
     };
+    const ingestionJob = CORE_DURABLE_INGESTION ? await enqueueIngestion(supabase, {
+      deviceRow: baseDeviceRow, payload: req.body, recordedAt: readingCreatedAt,
+      componentHealth: receivedHardwareDiagnostics, legacyPayload: enrichedReadingPayload,
+    }) : null;
+    if (ingestionJob) readingCreatedAt = ingestionJob.recorded_at;
     const incomingCreatedTs = new Date(readingCreatedAt).getTime();
     const existingLastSeenTs = existingDeviceRow?.last_seen
       ? new Date(existingDeviceRow.last_seen).getTime()
@@ -4358,7 +4366,9 @@ app.post("/api/temperature", async (req, res) => {
       incomingCreatedTs + 1000 < existingLastSeenTs;
     const isHistoricalBackfill =
       Boolean(existingDeviceRow) &&
-      (shouldMarkOfflineCaptured || isQueuedOlderThanCurrent);
+      (shouldMarkOfflineCaptured || isQueuedOlderThanCurrent ||
+        (Number.isFinite(incomingCreatedTs) && Number.isFinite(existingLastSeenTs) &&
+         incomingCreatedTs + 1000 < existingLastSeenTs));
 
     failureStage = "validar_cadencia";
     let { data: latestReadingForRate, error: latestReadingForRateError } =
@@ -4397,7 +4407,13 @@ app.post("/api/temperature", async (req, res) => {
       incoming: { ...readingPayload, ...incomingReadingMeta },
     });
 
-    if (storedReading) {
+    if (ingestionJob) {
+      // Every accepted durable job requires both history representations, even
+      // when the legacy cadence filter would otherwise omit this sample.
+      const legacy = await persistLegacyReading(supabase, ingestionJob);
+      if (!legacy.stored) throw Object.assign(new Error(legacy.reason), { status: 409 });
+      storedReading = true;
+    } else if (storedReading) {
       failureStage = "inserir_leitura";
       const compatibleReadingPayload = { ...enrichedReadingPayload };
       let insertReadingsError = null;
@@ -4453,10 +4469,10 @@ app.post("/api/temperature", async (req, res) => {
         ...(incomingFirmwareVersion
           ? { firmware_version: incomingFirmwareVersion }
           : {}),
-        ...(receivedHardwareDiagnostics
+        ...(!isHistoricalBackfill && receivedHardwareDiagnostics
           ? { hardware_diagnostics: receivedHardwareDiagnostics }
           : {}),
-        communication_diagnostics: receivedCommunicationDiagnostics,
+        ...(!isHistoricalBackfill ? { communication_diagnostics: receivedCommunicationDiagnostics } : {}),
         ...(isHistoricalBackfill
           ? {}
           : {
@@ -4590,13 +4606,19 @@ app.post("/api/temperature", async (req, res) => {
     }
 
     const refreshedCfg = getDeviceConfig(freshDeviceRow);
-    const normalizedIngestion = await persistNormalizedTelemetry({
+    const writeNormalized = () => persistNormalizedTelemetry({
       deviceRow: freshDeviceRow,
-      payload: req.body,
+      payload: ingestionJob?.raw_payload || req.body,
       recordedAt: readingCreatedAt,
-      componentHealth: receivedHardwareDiagnostics,
+      componentHealth: ingestionJob?.component_health || receivedHardwareDiagnostics,
+      recoveryKey: ingestionJob?.idempotency_key || null,
     });
-    const componentHealth = await persistComponentHealth({
+    const recovered = ingestionJob ? await recoverDualWrite(supabase, ingestionJob, writeNormalized) : null;
+    if (recovered && !recovered.stored) {
+      throw Object.assign(new Error(recovered.reason), { status: recovered.reason === "telemetry_identity_conflict" ? 409 : 503 });
+    }
+    const normalizedIngestion = recovered ? recovered.normalized : await writeNormalized();
+    const componentHealth = isHistoricalBackfill ? { stored: false, reason: "historical_sample" } : await persistComponentHealth({
       deviceRow: freshDeviceRow,
       snapshot: receivedHardwareDiagnostics,
       ingestionBatchId: normalizedIngestion?.batch_id || null,
@@ -4608,7 +4630,7 @@ app.post("/api/temperature", async (req, res) => {
       maintenance: refreshedCfg.maintenance,
       observedAt: currentNowIso,
     });
-    const coreState = await persistDeviceState({
+    const coreState = isHistoricalBackfill ? { stored: false, reason: "historical_sample" } : await persistDeviceState({
       deviceRow: freshDeviceRow,
       snapshot: coreStateSnapshot,
     });
@@ -4700,7 +4722,7 @@ app.post("/api/temperature", async (req, res) => {
     });
   } catch (error) {
     console.error(`Erro em /api/temperature [${failureStage}]:`, error);
-    res.status(500).json({
+    res.status(error.status || 500).json({
       error: "Erro interno no servidor",
       stage: failureStage,
     });
@@ -4953,8 +4975,8 @@ app.get("/api/dashboard/device/:id/history", async (req, res) => {
         hour: "2-digit",
         minute: "2-digit",
       }),
-      temperature: Number(row.temperature),
-      humidity: Number(row.humidity),
+      temperature: toOptionalNumber(row.temperature),
+      humidity: toOptionalNumber(row.humidity),
       created_at: row.created_at,
       device_status: row.device_status,
       alarm_ack: row.alarm_ack,
@@ -5019,11 +5041,11 @@ app.get("/api/dashboard/device/:id/alerts", async (req, res) => {
         sent_at: row.sent_at,
         temperature:
           row.temperature !== null && row.temperature !== undefined
-            ? Number(row.temperature)
+            ? toOptionalNumber(row.temperature)
             : null,
         humidity:
           row.humidity !== null && row.humidity !== undefined
-            ? Number(row.humidity)
+            ? toOptionalNumber(row.humidity)
             : null,
       };
     });
@@ -5077,8 +5099,8 @@ app.get("/api/dashboard/device/:id/summary", async (req, res) => {
     const hums = [];
 
     for (const row of readings || []) {
-      const temp = Number(row.temperature);
-      const hum = Number(row.humidity);
+      const temp = toOptionalNumber(row.temperature);
+      const hum = toOptionalNumber(row.humidity);
 
       if (Number.isFinite(temp)) temps.push(temp);
       if (Number.isFinite(hum)) hums.push(hum);
@@ -5206,11 +5228,11 @@ app.get(["/api/device/:id/report", "/api/dashboard/device/:id/report"], async (r
     );
 
     const temperatures = rows
-      .map((row) => Number(row.temperature))
+      .map((row) => toOptionalNumber(row.temperature))
       .filter((value) => Number.isFinite(value));
 
     const humidities = rows
-      .map((row) => Number(row.humidity))
+      .map((row) => toOptionalNumber(row.humidity))
       .filter((value) => Number.isFinite(value));
 
     const tempMin = temperatures.length ? Math.min(...temperatures) : null;
@@ -5685,12 +5707,8 @@ app.post("/api/device/:id/config", async (req, res) => {
       payload.location = sanitizeLocation(location);
     }
 
-    const { data: updatedRow, error } = await supabase
-      .from("devices")
-      .update(payload)
-      .eq("device_id", deviceId)
-      .select("*")
-      .single();
+    const updatedRow = await safeWrite(supabase, deviceRow, payload);
+    const error = null;
 
     if (error) {
       return res.status(500).json({ error: error.message });
@@ -5708,6 +5726,19 @@ app.post("/api/device/:id/config", async (req, res) => {
     console.error("Erro em /api/device/:id/config [POST]:", error);
     res.status(500).json({ error: "Erro interno no servidor" });
   }
+});
+
+app.post("/api/device/:id/commands/:token/result", async (req, res) => {
+  try {
+    const auth = await authenticateDevice({ authorization: getAuthToken(req), deviceId: req.params.id });
+    if (!auth.authorized) return res.status(401).json({ error: "Não autorizado" });
+    const { data, error } = await supabase.rpc("sts_complete_command", {
+      p_device_code: req.params.id, p_token: req.params.token,
+      p_state: req.body.state, p_result: req.body.result || {},
+    });
+    if (error) return res.status(409).json({ error: "Resultado de comando inválido ou expirado." });
+    return res.json({ command: data });
+  } catch { return res.status(503).json({ error: "Não foi possível confirmar o comando." }); }
 });
 
 // -------------------- OBTER CONFIG DISPOSITIVO --------------------
@@ -5738,6 +5769,20 @@ app.get("/api/device/:id/config", async (req, res) => {
     }
 
     const config = getDeviceConfig(data);
+    if (config.remote_ack_token) {
+      const command = await supabase.from("device_commands").select("*")
+        .eq("device_id", data.id).eq("token", config.remote_ack_token).maybeSingle();
+      if (command.error) throw command.error;
+      if (!command.data || !["pending", "delivered"].includes(command.data.state) || Date.parse(command.data.expires_at) <= Date.now()) {
+        delete config.remote_ack_token;
+      } else {
+        const delivered = await supabase.from("device_commands").update({ state: "delivered", delivered_at: nowIso() })
+          .eq("id", command.data.id).eq("state", "pending");
+        if (delivered.error) throw delivered.error;
+        config.command_id = command.data.id;
+        config.command_expires_at = command.data.expires_at;
+      }
+    }
     const contactAt = nowIso();
     const contactUpdate = await supabase
       .from("devices")

@@ -17,7 +17,7 @@ function deriveOperationalState(value) {
   const text = String(value || "").toUpperCase();
   if (/CRITICAL|CRITICO|ALARM|ALARME/.test(text)) return OPERATIONAL_STATES.CRITICAL;
   if (/WARNING|WARN|ALERT|ATENCAO/.test(text)) return OPERATIONAL_STATES.WARNING;
-  if (/NORMAL|OK|ACK/.test(text)) return OPERATIONAL_STATES.NORMAL;
+  if (/^(NORMAL|OK)$/.test(text)) return OPERATIONAL_STATES.NORMAL;
   return OPERATIONAL_STATES.UNKNOWN;
 }
 
@@ -31,7 +31,7 @@ function deriveCommunicationState(evidence = {}) {
   if (
     (Number.isFinite(rssi) && rssi < -75) ||
     (failures > 0 && failures >= successes) ||
-    (lastHttpStatus > 0 && (lastHttpStatus < 200 || lastHttpStatus >= 500))
+    (lastHttpStatus > 0 && (lastHttpStatus < 200 || lastHttpStatus >= 400))
   ) {
     return COMMUNICATION_STATES.DEGRADED;
   }

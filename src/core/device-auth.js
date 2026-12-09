@@ -27,6 +27,8 @@ function createDeviceAuthenticator({
   markCredentialUsed = async () => {},
   legacyToken = "",
   allowLegacy = false,
+  allowLegacyDevice = async () => true,
+  onUsageError = () => {},
   now = () => new Date(),
 }) {
   if (typeof findCredential !== "function") {
@@ -54,11 +56,13 @@ function createDeviceAuthenticator({
       (!expiresAt || (!Number.isNaN(expiresAt.getTime()) && expiresAt > currentTime));
 
     if (usable) {
-      await markCredentialUsed(credential.id, currentTime.toISOString());
+      try { await markCredentialUsed(credential.id, currentTime.toISOString()); }
+      catch (error) { onUsageError(error); }
       return { authorized: true, method: "device", credentialId: credential.id };
     }
 
-    if (allowLegacy && constantTimeEqual(token, legacyToken)) {
+    if (allowLegacy && constantTimeEqual(token, legacyToken) &&
+        await allowLegacyDevice(normalizedDeviceId)) {
       return { authorized: true, method: "legacy" };
     }
 
