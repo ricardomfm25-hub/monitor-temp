@@ -5741,6 +5741,64 @@ app.post("/api/device/:id/commands/:token/result", async (req, res) => {
   } catch { return res.status(503).json({ error: "Não foi possível confirmar o comando." }); }
 });
 
+// -------------------- CONFIG REPORTADA PELO DISPOSITIVO --------------------
+// The device confirms which config_version it processed, what it applied and
+// which fields it rejected (with a reason). Only Core writes these columns.
+const loadConfigSync = () => import("./src/core/config-sync.mjs");
+app.post("/api/device/:id/config/report", async (req, res) => {
+  try {
+    const auth = await authenticateDevice({ authorization: getAuthToken(req), deviceId: req.params.id });
+    if (!auth.authorized) return res.status(401).json({ error: "Não autorizado" });
+
+    const { normalizeConfigReport } = await loadConfigSync();
+    const parsed = normalizeConfigReport(req.body);
+    if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+    const report = parsed.report;
+
+    const { data: device, error: deviceError } = await supabase
+      .from("devices")
+      .select("device_id, config_version, reported_config_version")
+      .eq("device_id", req.params.id)
+      .maybeSingle();
+    if (deviceError) throw deviceError;
+    if (!device) return res.status(404).json({ error: "Dispositivo não encontrado." });
+    if (report.config_version > Number(device.config_version || 0)) {
+      return res.status(409).json({ error: "Versão de configuração desconhecida." });
+    }
+    if (Number.isInteger(device.reported_config_version) &&
+        report.config_version < device.reported_config_version) {
+      // Late retry of an older report: keep the newer confirmation.
+      return res.json({ ok: true, ignored: "older_report", desired_version: device.config_version });
+    }
+
+    const reportedAt = nowIso();
+    const { error: updateError } = await supabase
+      .from("devices")
+      .update({
+        reported_config: {
+          applied: report.applied,
+          rejected: report.rejected,
+          firmware_version: report.firmware_version,
+        },
+        reported_config_version: report.config_version,
+        reported_config_at: reportedAt,
+      })
+      .eq("device_id", req.params.id);
+    if (updateError) throw updateError;
+
+    incrementCoreMetric("config.reported", { rejected: report.rejected.length ? "yes" : "no" });
+    return res.json({
+      ok: true,
+      desired_version: device.config_version,
+      in_sync: report.config_version === device.config_version,
+      reported_at: reportedAt,
+    });
+  } catch (error) {
+    console.error("Erro ao registar config reportada:", error);
+    return res.status(503).json({ error: "Não foi possível registar a configuração." });
+  }
+});
+
 // -------------------- OBTER CONFIG DISPOSITIVO --------------------
 app.get("/api/device/:id/config", async (req, res) => {
   const authorization = await authenticateDevice({

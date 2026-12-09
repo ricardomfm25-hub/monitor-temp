@@ -1,5 +1,6 @@
 import { updateDeviceSafely } from "@/lib/core-write";
 import { requireDeviceAccess } from "@/lib/core-access";
+import { CONFIG_LIMITS, deriveConfigSyncStatus } from "@/lib/config-sync";
 import { createClient } from "@/utils/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -84,6 +85,20 @@ function validateConfig(config) {
     errors.push("A histerese não pode ser negativa.");
   }
 
+  const [tempMin, tempMax] = CONFIG_LIMITS.temp_c;
+  if ([config.temp_low_c, config.temp_high_c].some((v) => v < tempMin || v > tempMax)) {
+    errors.push(`Os limites de temperatura devem estar entre ${tempMin} e ${tempMax} °C.`);
+  }
+  const [humMin, humMax] = CONFIG_LIMITS.hum;
+  if ([config.hum_low, config.hum_high].some((v) => v < humMin || v > humMax)) {
+    errors.push(`Os limites de humidade devem estar entre ${humMin} e ${humMax} %.`);
+  }
+  if (config.hyst_c > CONFIG_LIMITS.hyst_c[1] || config.hyst_hum > CONFIG_LIMITS.hyst_hum[1]) {
+    errors.push(
+      `A histerese máxima é ${CONFIG_LIMITS.hyst_c[1]} °C e ${CONFIG_LIMITS.hyst_hum[1]} %.`
+    );
+  }
+
   if (
     config.send_interval_s < MIN_SEND_INTERVAL_SECONDS ||
     config.send_interval_s > MAX_SEND_INTERVAL_SECONDS
@@ -130,7 +145,7 @@ export async function GET(_request, context) {
   try {
     const { data: device, error } = await supabase
       .from("devices")
-      .select("device_id, name, location, config, config_version, updated_at")
+      .select("device_id, name, location, config, config_version, updated_at, config_updated_at, reported_config, reported_config_version, reported_config_at")
       .eq("device_id", deviceId)
       .maybeSingle();
 
@@ -146,6 +161,11 @@ export async function GET(_request, context) {
       config: normalizeConfig(device.config || {}),
       config_version: device.config_version ?? 1,
       updated_at: device.updated_at || null,
+      config_updated_at: device.config_updated_at || null,
+      reported_config: device.reported_config || null,
+      reported_config_version: device.reported_config_version ?? null,
+      reported_config_at: device.reported_config_at || null,
+      config_sync: deriveConfigSyncStatus(device),
       can_edit: access.canEdit,
     });
   } catch (error) {
@@ -299,6 +319,11 @@ export async function POST(request, context) {
       config: normalizeConfig(updated.config || {}),
       config_version: updated.config_version,
       updated_at: updated.updated_at,
+      config_updated_at: updated.config_updated_at || null,
+      reported_config: updated.reported_config || null,
+      reported_config_version: updated.reported_config_version ?? null,
+      reported_config_at: updated.reported_config_at || null,
+      config_sync: deriveConfigSyncStatus(updated),
       remote_ack_requested: remoteAckRequested,
     });
   } catch (error) {

@@ -13,6 +13,7 @@ import { FirmwareVersionBadge } from "./components/FirmwareVersionBadge";
 import { APP_VERSION_LABEL } from "./version";
 import EnvironmentBadge from "./components/EnvironmentBadge";
 import { isHiddenFromOperationalView } from "./environment";
+import ConfigSyncStatus, { configSyncLabel } from "./components/ConfigSyncStatus";
 import {
   BarChart3,
   Bell,
@@ -5703,6 +5704,10 @@ const communicationHealth = useMemo(
       ...device,
       config: refreshedConfig,
       config_version: data?.config_version ?? device?.config_version,
+      config_updated_at: data?.config_updated_at ?? device?.config_updated_at,
+      reported_config: data?.reported_config ?? device?.reported_config,
+      reported_config_version: data?.reported_config_version ?? device?.reported_config_version,
+      reported_config_at: data?.reported_config_at ?? device?.reported_config_at,
       name: data?.name ?? device?.name,
       location: data?.location ?? device?.location,
       updated_at: data?.updated_at ?? device?.updated_at,
@@ -5862,6 +5867,10 @@ const communicationHealth = useMemo(
       ...device,
       config: refreshedConfig,
       config_version: data?.config_version ?? device?.config_version,
+      config_updated_at: data?.config_updated_at ?? device?.config_updated_at,
+      reported_config: data?.reported_config ?? device?.reported_config,
+      reported_config_version: data?.reported_config_version ?? device?.reported_config_version,
+      reported_config_at: data?.reported_config_at ?? device?.reported_config_at,
       name: data?.name ?? device?.name,
       location: data?.location ?? device?.location,
       updated_at: data?.updated_at ?? device?.updated_at,
@@ -7581,6 +7590,9 @@ function downloadPdfReport() {
               <div>
                 <div style={styles.settingsSaveTitle}>{t("applyConfiguration")}</div>
                 <div style={styles.cardHint}>{t("configurationSyncHint")}</div>
+                <div style={{ marginTop: 8 }}>
+                  <ConfigSyncStatus device={device} language={language} />
+                </div>
               </div>
               <button
                 style={styles.primaryButton}
@@ -7639,7 +7651,15 @@ function downloadPdfReport() {
                 icon={Wrench}
               />
               <InfoItem label={t("application")} value={APP_VERSION_LABEL} icon={LayoutDashboard} />
-              <InfoItem label={t("configVersion")} value={device?.config_version ?? "-"} icon={Settings} />
+              <InfoItem
+                label={t("configVersion")}
+                value={
+                  device?.config_version !== undefined && device?.config_version !== null
+                    ? `${device.config_version} · ${configSyncLabel(device, language)}`
+                    : "-"
+                }
+                icon={Settings}
+              />
               <InfoItem label={t("lastUpdate")} value={formatDateTime(device?.updated_at || device?.last_seen, language)} icon={Clock} />
             </div>
           </section>
