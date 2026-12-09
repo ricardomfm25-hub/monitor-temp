@@ -30,12 +30,18 @@ const REASON_LABELS = {
     above_max: "acima do máximo aceite",
     below_min: "abaixo do mínimo aceite",
     low_not_below_high: "o mínimo tem de ser inferior ao máximo",
+    invalid_order: "limites fora de ordem (mínimo, máximo e críticos)",
+    hysteresis_too_large: "histerese maior que metade do intervalo",
+    not_numeric: "não é um número válido",
     invalid: "valor inválido",
   },
   en: {
     above_max: "above the accepted maximum",
     below_min: "below the accepted minimum",
     low_not_below_high: "minimum must be below maximum",
+    invalid_order: "limits out of order (minimum, maximum and critical)",
+    hysteresis_too_large: "hysteresis larger than half the range",
+    not_numeric: "not a valid number",
     invalid: "invalid value",
   },
 };

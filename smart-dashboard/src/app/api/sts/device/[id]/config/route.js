@@ -93,6 +93,16 @@ function validateConfig(config) {
   if ([config.hum_low, config.hum_high].some((v) => v < humMin || v > humMax)) {
     errors.push(`Os limites de humidade devem estar entre ${humMin} e ${humMax} %.`);
   }
+  // Same rule as the firmware: the hysteresis band must fit twice in the range.
+  if (
+    config.temp_low_c < config.temp_high_c &&
+    !(2 * config.hyst_c < config.temp_high_c - config.temp_low_c)
+  ) {
+    errors.push("A histerese de temperatura tem de ser menor que metade do intervalo entre mínimo e máximo.");
+  }
+  if (config.hum_low < config.hum_high && !(2 * config.hyst_hum < config.hum_high - config.hum_low)) {
+    errors.push("A histerese de humidade tem de ser menor que metade do intervalo entre mínimo e máximo.");
+  }
   if (config.hyst_c > CONFIG_LIMITS.hyst_c[1] || config.hyst_hum > CONFIG_LIMITS.hyst_hum[1]) {
     errors.push(
       `A histerese máxima é ${CONFIG_LIMITS.hyst_c[1]} °C e ${CONFIG_LIMITS.hyst_hum[1]} %.`

@@ -59,7 +59,7 @@
 static_assert(STS_ALLOW_INSECURE_TLS == 0, "Insecure TLS is forbidden for STS staging firmware");
 
 #define DEVICE_ID STS_DEVICE_ID
-#define FIRMWARE_VERSION "V2.11-STAGING"
+#define FIRMWARE_VERSION "V2.12-STAGING"
 // A versao e definida apenas aqui e segue em todas as telemetrias,
 // incluindo leituras recuperadas da fila offline.
 static_assert(sizeof(FIRMWARE_VERSION) > 1, "FIRMWARE_VERSION must not be empty");
@@ -281,6 +281,29 @@ bool environmentConfigValid = false;
 bool maintenanceModeActive = false;
 String maintenanceState = "INACTIVE";
 String lastRemoteAckToken = "";
+// Confirmacao da configuracao ao Core (POST /config/report) e resultado do
+// ACK remoto (POST /commands/:token/result). Pendentes ficam em RAM e sao
+// reenviados com intervalo; nunca bloqueiam o alarme local.
+int reportedConfigVersionSent = -1;
+int pendingConfigReportVersion = -1;
+bool configReportPending = false;
+String pendingConfigReport = "";
+unsigned long lastConfigReportAttemptMs = 0;
+String pendingAckResultToken = "";
+String pendingAckResultJson = "";
+unsigned long pendingAckResultSinceMs = 0;
+unsigned long lastAckResultAttemptMs = 0;
+const unsigned long CONFIG_REPORT_RETRY_MS = 60000;
+const unsigned long ACK_RESULT_RETRY_MS = 30000;
+const unsigned long ACK_RESULT_MAX_AGE_MS = 10UL * 60UL * 1000UL;
+// Limites aceites na configuracao remota. Iguais a CONFIG_LIMITS em
+// src/core/config-sync.mjs (Core e dashboard).
+const float CONFIG_TEMP_MIN_C = -40.0f;
+const float CONFIG_TEMP_MAX_C = 80.0f;
+const float CONFIG_HUM_MIN = 0.0f;
+const float CONFIG_HUM_MAX = 100.0f;
+const float CONFIG_HYST_C_MAX = 10.0f;
+const float CONFIG_HYST_HUM_MAX = 20.0f;
 
 // ========================
 // INTERVALS
@@ -310,7 +333,9 @@ const int MAX_SEND_INTERVAL_S = 15 * 60;
 const char* PREF_TELEMETRY_SEQUENCE_NEXT = "seq_next";
 const uint32_t TELEMETRY_SEQUENCE_MIGRATION_FLOOR = 1000000UL;
 const uint32_t TELEMETRY_SEQUENCE_BLOCK_SIZE = 4096UL;
-const int MAX_DISPLAY_STANDBY_MIN = 3;
+const int MIN_DISPLAY_STANDBY_MIN = 1;
+const int MAX_DISPLAY_STANDBY_MIN = 10;
+const int DEFAULT_DISPLAY_STANDBY_MIN = 3;
 const float IMMEDIATE_SEND_TEMP_DELTA_C = 1.0;
 const float IMMEDIATE_SEND_HUM_DELTA = 5.0;
 const unsigned long VALUE_CHANGE_SEND_MIN_INTERVAL_MS = 30000;
@@ -625,6 +650,10 @@ bool shouldSendImmediateTelemetry(float temperature, float humidity);
 void markTelemetrySentSnapshot(float temperature, float humidity);
 void queueTelemetryNow(float temperature, float humidity, unsigned long now);
 bool fetchRemoteConfig();
+void flushDeviceReports();
+String configNumber(float value);
+String buildConfigReport(const String &rejectedJson);
+void queueAckResult(const String &token, bool acknowledged, const char* reason);
 void loadLocalConfig();
 void saveLocalConfig();
 void setupOta();
@@ -987,8 +1016,8 @@ void loadLocalConfig() {
 
   if (sendIntervalS < MIN_SEND_INTERVAL_S) sendIntervalS = MIN_SEND_INTERVAL_S;
   if (sendIntervalS > MAX_SEND_INTERVAL_S) sendIntervalS = MAX_SEND_INTERVAL_S;
-  if (displayStandbyMin <= 0 || displayStandbyMin > MAX_DISPLAY_STANDBY_MIN) {
-    displayStandbyMin = MAX_DISPLAY_STANDBY_MIN;
+  if (displayStandbyMin < MIN_DISPLAY_STANDBY_MIN || displayStandbyMin > MAX_DISPLAY_STANDBY_MIN) {
+    displayStandbyMin = DEFAULT_DISPLAY_STANDBY_MIN;
   }
 
   sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
@@ -4349,32 +4378,138 @@ bool fetchRemoteConfig() {
 
   JsonObject config = doc["config"];
   int newVersion = doc["config_version"] | 0;
-  const float nextTempLowC = config["temp_low_c"] | tempLowC;
-  const float nextTempHighC = config["temp_high_c"] | tempHighC;
-  const float nextHumLow = config["hum_low"] | humLow;
-  const float nextHumHigh = config["hum_high"] | humHigh;
-  const float nextHystC = config["hyst_c"] | hystC;
-  const float nextHystHum = config["hyst_hum"] | hystHum;
-  const char* processKeys[] = {"temp_low_c", "temp_high_c", "hum_low", "hum_high", "hyst_c", "hyst_hum", "temp_critical_low_c", "temp_critical_high_c", "hum_critical_low", "hum_critical_high"};
-  for (const char* key : processKeys) {
-    if (!config[key].isNull() && !config[key].is<float>()) {
-      Serial.println("Config rejeitada: limite nao numerico; configuracao anterior preservada.");
-      return false;
+
+  // Validacao campo a campo. Um valor invalido e rejeitado com motivo e o
+  // equipamento mantem o valor atual desse campo; o resto e aplicado.
+  // Os limites de processo (temperatura, humidade, histereses e criticos)
+  // dependem uns dos outros e sao aceites ou rejeitados em conjunto.
+  String rejectedJson = "";
+  uint8_t rejectedCount = 0;
+  auto addRejected = [&](const char* field, JsonVariantConst value, const char* reason) {
+    if (rejectedCount > 0) rejectedJson += ",";
+    rejectedJson += "{\"field\":\"";
+    rejectedJson += field;
+    rejectedJson += "\",\"value\":";
+    if (value.is<bool>()) rejectedJson += value.as<bool>() ? "true" : "false";
+    else if (value.is<float>()) rejectedJson += configNumber(value.as<float>());
+    else rejectedJson += "null";
+    rejectedJson += ",\"reason\":\"";
+    rejectedJson += reason;
+    rejectedJson += "\"}";
+    rejectedCount++;
+  };
+
+  struct ProcessField {
+    const char* key;
+    float current;
+    float minValue;
+    float maxValue;
+    float next;
+    const char* reason;
+  };
+  ProcessField processFields[] = {
+    {"temp_low_c", tempLowC, CONFIG_TEMP_MIN_C, CONFIG_TEMP_MAX_C, tempLowC, nullptr},
+    {"temp_high_c", tempHighC, CONFIG_TEMP_MIN_C, CONFIG_TEMP_MAX_C, tempHighC, nullptr},
+    {"hum_low", humLow, CONFIG_HUM_MIN, CONFIG_HUM_MAX, humLow, nullptr},
+    {"hum_high", humHigh, CONFIG_HUM_MIN, CONFIG_HUM_MAX, humHigh, nullptr},
+    {"hyst_c", hystC, 0.0f, CONFIG_HYST_C_MAX, hystC, nullptr},
+    {"hyst_hum", hystHum, 0.0f, CONFIG_HYST_HUM_MAX, hystHum, nullptr},
+  };
+  const char* processGroupReason = nullptr;
+  for (ProcessField &field : processFields) {
+    JsonVariantConst value = config[field.key].as<JsonVariantConst>();
+    if (value.isNull()) continue;
+    if (!value.is<float>() || !isfinite(value.as<float>())) {
+      field.reason = "not_numeric";
+    } else {
+      field.next = value.as<float>();
+      if (field.next < field.minValue) field.reason = "below_min";
+      else if (field.next > field.maxValue) field.reason = "above_max";
+    }
+    if (field.reason != nullptr && processGroupReason == nullptr) processGroupReason = field.reason;
+  }
+  float nextTempLowC = processFields[0].next;
+  float nextTempHighC = processFields[1].next;
+  float nextHumLow = processFields[2].next;
+  float nextHumHigh = processFields[3].next;
+  float nextHystC = processFields[4].next;
+  float nextHystHum = processFields[5].next;
+
+  const char* criticalKeys[] = {"temp_critical_low_c", "temp_critical_high_c", "hum_critical_low", "hum_critical_high"};
+  for (const char* key : criticalKeys) {
+    if (!config[key].isNull() && !config[key].is<float>() && processGroupReason == nullptr) {
+      processGroupReason = "invalid_order";
     }
   }
-  const float nextTempCriticalLowC = config["temp_critical_low_c"] | (nextTempLowC - 2.0f);
-  const float nextTempCriticalHighC = config["temp_critical_high_c"] | (nextTempHighC + 2.0f);
-  const float nextHumCriticalLow = config["hum_critical_low"] | max(0.0f, nextHumLow - 5.0f);
-  const float nextHumCriticalHigh = config["hum_critical_high"] | min(100.0f, nextHumHigh + 5.0f);
-  if (!isfinite(nextTempCriticalLowC) || !isfinite(nextTempCriticalHighC) ||
-      !isfinite(nextHumCriticalLow) || !isfinite(nextHumCriticalHigh) ||
-      !(nextTempCriticalLowC <= nextTempLowC && nextTempLowC < nextTempHighC && nextTempHighC <= nextTempCriticalHighC) ||
-      !(0 <= nextHumCriticalLow && nextHumCriticalLow <= nextHumLow && nextHumLow < nextHumHigh && nextHumHigh <= nextHumCriticalHigh && nextHumCriticalHigh <= 100) ||
-      !(nextHystC >= 0 && 2 * nextHystC < nextTempHighC - nextTempLowC) ||
-      !(nextHystHum >= 0 && 2 * nextHystHum < nextHumHigh - nextHumLow)) {
-    Serial.println("Config rejeitada: ordem dos limites/histerese invalida; configuracao anterior preservada.");
-    return false;
+  float nextTempCriticalLowC = config["temp_critical_low_c"] | (nextTempLowC - 2.0f);
+  float nextTempCriticalHighC = config["temp_critical_high_c"] | (nextTempHighC + 2.0f);
+  float nextHumCriticalLow = config["hum_critical_low"] | max(0.0f, nextHumLow - 5.0f);
+  float nextHumCriticalHigh = config["hum_critical_high"] | min(100.0f, nextHumHigh + 5.0f);
+
+  if (processGroupReason == nullptr) {
+    if (!(nextTempLowC < nextTempHighC) || !(nextHumLow < nextHumHigh)) {
+      processGroupReason = "low_not_below_high";
+    } else if (!isfinite(nextTempCriticalLowC) || !isfinite(nextTempCriticalHighC) ||
+               !isfinite(nextHumCriticalLow) || !isfinite(nextHumCriticalHigh) ||
+               !(nextTempCriticalLowC <= nextTempLowC && nextTempHighC <= nextTempCriticalHighC) ||
+               !(0 <= nextHumCriticalLow && nextHumCriticalLow <= nextHumLow &&
+                 nextHumHigh <= nextHumCriticalHigh && nextHumCriticalHigh <= 100)) {
+      processGroupReason = "invalid_order";
+    } else if (!(2 * nextHystC < nextTempHighC - nextTempLowC) ||
+               !(2 * nextHystHum < nextHumHigh - nextHumLow)) {
+      processGroupReason = "hysteresis_too_large";
+    }
   }
+
+  const bool processRejected = processGroupReason != nullptr;
+  if (processRejected) {
+    // Rejeita os campos de processo pedidos que diferem do valor atual.
+    for (ProcessField &field : processFields) {
+      JsonVariantConst value = config[field.key].as<JsonVariantConst>();
+      if (value.isNull()) continue;
+      const bool differs = field.reason != nullptr || fabsf(field.next - field.current) > 0.001f;
+      if (differs) addRejected(field.key, value, field.reason != nullptr ? field.reason : processGroupReason);
+    }
+    nextTempLowC = tempLowC;
+    nextTempHighC = tempHighC;
+    nextHumLow = humLow;
+    nextHumHigh = humHigh;
+    nextHystC = hystC;
+    nextHystHum = hystHum;
+    nextTempCriticalLowC = tempCriticalLowC;
+    nextTempCriticalHighC = tempCriticalHighC;
+    nextHumCriticalLow = humCriticalLow;
+    nextHumCriticalHigh = humCriticalHigh;
+    Serial.print("Limites de processo rejeitados (");
+    Serial.print(processGroupReason);
+    Serial.println("); limites atuais mantidos.");
+  }
+
+  int nextSendIntervalS = sendIntervalS;
+  JsonVariantConst sendValue = config["send_interval_s"].as<JsonVariantConst>();
+  if (!sendValue.isNull()) {
+    if (!sendValue.is<int>()) addRejected("send_interval_s", sendValue, "not_numeric");
+    else if (sendValue.as<int>() < MIN_SEND_INTERVAL_S) addRejected("send_interval_s", sendValue, "below_min");
+    else if (sendValue.as<int>() > MAX_SEND_INTERVAL_S) addRejected("send_interval_s", sendValue, "above_max");
+    else nextSendIntervalS = sendValue.as<int>();
+  }
+
+  int nextDisplayStandbyMin = displayStandbyMin;
+  JsonVariantConst standbyValue = config["display_standby_min"].as<JsonVariantConst>();
+  if (!standbyValue.isNull()) {
+    if (!standbyValue.is<int>()) addRejected("display_standby_min", standbyValue, "not_numeric");
+    else if (standbyValue.as<int>() < MIN_DISPLAY_STANDBY_MIN) addRejected("display_standby_min", standbyValue, "below_min");
+    else if (standbyValue.as<int>() > MAX_DISPLAY_STANDBY_MIN) addRejected("display_standby_min", standbyValue, "above_max");
+    else nextDisplayStandbyMin = standbyValue.as<int>();
+  }
+
+  bool nextBuzzerEnabled = buzzerEnabled;
+  JsonVariantConst buzzerValue = config["buzzer_enabled"].as<JsonVariantConst>();
+  if (!buzzerValue.isNull()) {
+    if (!buzzerValue.is<bool>()) addRejected("buzzer_enabled", buzzerValue, "invalid");
+    else nextBuzzerEnabled = buzzerValue.as<bool>();
+  }
+
   JsonObject maintenance = config["maintenance"];
   String nextMaintenanceState = maintenance["maintenance_state"] | "INACTIVE";
   nextMaintenanceState.toUpperCase();
@@ -4395,15 +4530,13 @@ bool fetchRemoteConfig() {
     if (alarmActive && !alarmAcked) {
       acknowledgeAlarm();
       Serial.println("ALARME ACK recebido remotamente pela dashboard.");
+      queueAckResult(remoteAckToken, true, nullptr);
     } else {
       Serial.println("Pedido ACK remoto recebido sem alarme ativo.");
+      queueAckResult(remoteAckToken, false, "no_active_alarm");
     }
   }
 
-
-  const int nextSendIntervalS = config["send_interval_s"] | sendIntervalS;
-  const int nextDisplayStandbyMin = config["display_standby_min"] | displayStandbyMin;
-  const bool nextBuzzerEnabled = config["buzzer_enabled"] | buzzerEnabled;
   const bool processConfigChanged =
     fabsf(nextTempCriticalLowC - tempCriticalLowC) > 0.001f ||
     fabsf(nextTempCriticalHighC - tempCriticalHighC) > 0.001f ||
@@ -4419,47 +4552,135 @@ bool fetchRemoteConfig() {
     nextSendIntervalS != sendIntervalS ||
     nextDisplayStandbyMin != displayStandbyMin ||
     nextBuzzerEnabled != buzzerEnabled;
+  const bool versionChanged = newVersion != configVersion;
 
-  if (newVersion == configVersion && !configValuesChanged) {
+  if (!versionChanged && !configValuesChanged) {
     Serial.println("Config sem alteracoes.");
-    return true;
+  } else {
+    tempCriticalLowC = nextTempCriticalLowC;
+    tempCriticalHighC = nextTempCriticalHighC;
+    humCriticalLow = nextHumCriticalLow;
+    humCriticalHigh = nextHumCriticalHigh;
+    if (processConfigChanged) { activeAlarmMask = 0; activeAlertMask = 0; }
+    tempLowC = nextTempLowC;
+    tempHighC = nextTempHighC;
+    humLow = nextHumLow;
+    humHigh = nextHumHigh;
+    hystC = nextHystC;
+    hystHum = nextHystHum;
+    sendIntervalS = nextSendIntervalS;
+    displayStandbyMin = nextDisplayStandbyMin;
+    buzzerEnabled = nextBuzzerEnabled;
+
+    sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
+    oledStandbyMs = (unsigned long)displayStandbyMin * 60UL * 1000UL;
+    configVersion = newVersion;
+    lastHeartbeatMs = 0;
+
+    saveLocalConfig();
+
+    Serial.println("Nova config aplicada:");
+    Serial.print("sendIntervalS: "); Serial.println(sendIntervalS);
+    Serial.print("displayStandbyMin: "); Serial.println(displayStandbyMin);
+    Serial.print("buzzerEnabled: "); Serial.println(buzzerEnabled ? "sim" : "nao");
+    Serial.print("configVersion: "); Serial.println(configVersion);
+  }
+  if (rejectedCount > 0) {
+    Serial.print("Campos rejeitados: ");
+    Serial.println(rejectedJson);
   }
 
-  tempCriticalLowC = nextTempCriticalLowC;
-  tempCriticalHighC = nextTempCriticalHighC;
-  humCriticalLow = nextHumCriticalLow;
-  humCriticalHigh = nextHumCriticalHigh;
-  if (processConfigChanged) { activeAlarmMask = 0; activeAlertMask = 0; }
-  tempLowC = nextTempLowC;
-  tempHighC = nextTempHighC;
-  humLow = nextHumLow;
-  humHigh = nextHumHigh;
-  hystC = nextHystC;
-  hystHum = nextHystHum;
-  sendIntervalS = nextSendIntervalS;
-  displayStandbyMin = nextDisplayStandbyMin;
-  buzzerEnabled = nextBuzzerEnabled;
-
-  if (sendIntervalS < MIN_SEND_INTERVAL_S) sendIntervalS = MIN_SEND_INTERVAL_S;
-  if (sendIntervalS > MAX_SEND_INTERVAL_S) sendIntervalS = MAX_SEND_INTERVAL_S;
-  if (displayStandbyMin <= 0 || displayStandbyMin > MAX_DISPLAY_STANDBY_MIN) {
-    displayStandbyMin = MAX_DISPLAY_STANDBY_MIN;
+  // Confirma ao Core a versao processada: quando muda e uma vez por arranque.
+  if (versionChanged || configValuesChanged || reportedConfigVersionSent != configVersion) {
+    pendingConfigReport = buildConfigReport(rejectedJson);
+    pendingConfigReportVersion = configVersion;
+    if (versionChanged || configValuesChanged || !configReportPending) lastConfigReportAttemptMs = 0;
+    configReportPending = true;
   }
-
-  sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
-  oledStandbyMs = (unsigned long)displayStandbyMin * 60UL * 1000UL;
-  configVersion = newVersion;
-  lastHeartbeatMs = 0;
-
-  saveLocalConfig();
-
-  Serial.println("Nova config aplicada:");
-  Serial.print("sendIntervalS: "); Serial.println(sendIntervalS);
-  Serial.print("displayStandbyMin: "); Serial.println(displayStandbyMin);
-  Serial.print("buzzerEnabled: "); Serial.println(buzzerEnabled ? "sim" : "nao");
-  Serial.print("configVersion: "); Serial.println(configVersion);
+  flushDeviceReports();
 
   return true;
+}
+
+// Numero para JSON de configuracao: 6 algarismos significativos, null se
+// nao for finito (String(float) do Arduino escreve "nan"/"ovf", JSON invalido).
+String configNumber(float value) {
+  if (!isfinite(value)) return "null";
+  char encoded[24];
+  snprintf(encoded, sizeof(encoded), "%.6g", static_cast<double>(value));
+  return String(encoded);
+}
+
+String buildConfigReport(const String &rejectedJson) {
+  String json = "{\"config_version\":" + String(configVersion);
+  json += ",\"applied\":{";
+  json += "\"temp_low_c\":" + configNumber(tempLowC);
+  json += ",\"temp_high_c\":" + configNumber(tempHighC);
+  json += ",\"hum_low\":" + configNumber(humLow);
+  json += ",\"hum_high\":" + configNumber(humHigh);
+  json += ",\"hyst_c\":" + configNumber(hystC);
+  json += ",\"hyst_hum\":" + configNumber(hystHum);
+  json += ",\"send_interval_s\":" + String(sendIntervalS);
+  json += ",\"display_standby_min\":" + String(displayStandbyMin);
+  json += ",\"buzzer_enabled\":";
+  json += buzzerEnabled ? "true" : "false";
+  json += "},\"rejected\":[" + rejectedJson + "]";
+  json += ",\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\"}";
+  return json;
+}
+
+void queueAckResult(const String &token, bool acknowledged, const char* reason) {
+  String json = "{\"state\":\"executed\",\"result\":{\"acknowledged\":";
+  json += acknowledged ? "true" : "false";
+  if (reason != nullptr) {
+    json += ",\"reason\":\"";
+    json += reason;
+    json += "\"";
+  }
+  json += "}}";
+  pendingAckResultToken = token;
+  pendingAckResultJson = json;
+  pendingAckResultSinceMs = millis();
+  lastAckResultAttemptMs = 0;
+}
+
+// Envia confirmacoes pendentes, com intervalo entre tentativas.
+void flushDeviceReports() {
+  if (!isWifiConnected()) return;
+  const unsigned long now = millis();
+
+  if (pendingAckResultToken.length() > 0) {
+    if (now - pendingAckResultSinceMs > ACK_RESULT_MAX_AGE_MS) {
+      Serial.println("Resultado do ACK remoto descartado: sem confirmacao do Core em 10 min.");
+      pendingAckResultToken = "";
+      pendingAckResultJson = "";
+    } else if (lastAckResultAttemptMs == 0 || now - lastAckResultAttemptMs >= ACK_RESULT_RETRY_MS) {
+      lastAckResultAttemptMs = now;
+      String url = String(backendBaseUrl) + "/api/device/" + DEVICE_ID + "/commands/" + pendingAckResultToken + "/result";
+      if (postJsonWithRetry(url, pendingAckResultJson)) {
+        Serial.println("Resultado do ACK remoto confirmado ao Core.");
+        pendingAckResultToken = "";
+        pendingAckResultJson = "";
+      } else {
+        Serial.println("Falha ao confirmar ACK remoto; nova tentativa em 30 s.");
+      }
+    }
+  }
+
+  if (configReportPending &&
+      (lastConfigReportAttemptMs == 0 || now - lastConfigReportAttemptMs >= CONFIG_REPORT_RETRY_MS)) {
+    lastConfigReportAttemptMs = now;
+    String url = String(backendBaseUrl) + "/api/device/" + DEVICE_ID + "/config/report";
+    if (postJsonWithRetry(url, pendingConfigReport)) {
+      configReportPending = false;
+      reportedConfigVersionSent = pendingConfigReportVersion;
+      Serial.print("Config v");
+      Serial.print(pendingConfigReportVersion);
+      Serial.println(" confirmada ao Core.");
+    } else {
+      Serial.println("Falha ao confirmar config ao Core; nova tentativa em 60 s.");
+    }
+  }
 }
 
 // =====================================================
