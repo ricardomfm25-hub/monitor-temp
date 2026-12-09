@@ -59,7 +59,7 @@
 static_assert(STS_ALLOW_INSECURE_TLS == 0, "Insecure TLS is forbidden for STS staging firmware");
 
 #define DEVICE_ID STS_DEVICE_ID
-#define FIRMWARE_VERSION "V2.10"
+#define FIRMWARE_VERSION "V2.11-STAGING"
 // A versao e definida apenas aqui e segue em todas as telemetrias,
 // incluindo leituras recuperadas da fila offline.
 static_assert(sizeof(FIRMWARE_VERSION) > 1, "FIRMWARE_VERSION must not be empty");
@@ -216,9 +216,9 @@ const uint32_t SHT30_I2C_FREQUENCY_HZ = 100000;
 
 #define BUTTON_PIN    23
 #define BUZZER_PIN    19
-#define BUTTON_RGB_R_PIN 16
+#define BUTTON_RGB_R_PIN 18
 #define BUTTON_RGB_G_PIN 17
-#define BUTTON_RGB_B_PIN 18
+#define BUTTON_RGB_B_PIN 16
 
 const uint16_t BUZZER_FIRST_FREQUENCY_HZ = 1500;
 const uint16_t BUZZER_SECOND_FREQUENCY_HZ = 1750;
@@ -263,11 +263,15 @@ const uint16_t TFT_BG_OFFLINE = 0x1082;
 // REMOTE CONFIG DEFAULTS
 // ========================
 float tempLowC = 18.0;
-float tempHighC = 27.0;
+float tempHighC = 25.0;
 float humLow = 30.0;
 float humHigh = 60.0;
 float hystC = 0.5;
 float hystHum = 2.0;
+float tempCriticalLowC = 16.0;
+float tempCriticalHighC = 27.0;
+float humCriticalLow = 25.0;
+float humCriticalHigh = 65.0;
 
 int sendIntervalS = 60;
 int displayStandbyMin = 3;
@@ -310,10 +314,6 @@ const int MAX_DISPLAY_STANDBY_MIN = 3;
 const float IMMEDIATE_SEND_TEMP_DELTA_C = 1.0;
 const float IMMEDIATE_SEND_HUM_DELTA = 5.0;
 const unsigned long VALUE_CHANGE_SEND_MIN_INTERVAL_MS = 30000;
-const float TEMP_ALERT_MARGIN_C = 1.0;
-const float TEMP_ALERT_RELEASE_MARGIN_C = 1.2;
-const float HUM_ALERT_MARGIN = 5.0;
-const float HUM_ALERT_RELEASE_MARGIN = 6.0;
 
 unsigned long oledStandbyMs = 3UL * 60UL * 1000UL;
 unsigned long lastUserActivityMs = 0;
@@ -974,6 +974,10 @@ void loadLocalConfig() {
   humHigh = prefs.getFloat("hum_high", humHigh);
   hystC = prefs.getFloat("hyst_c", hystC);
   hystHum = prefs.getFloat("hyst_hum", hystHum);
+  tempCriticalLowC = prefs.getFloat("crit_t_low", tempLowC - 2.0f);
+  tempCriticalHighC = prefs.getFloat("crit_t_high", tempHighC + 2.0f);
+  humCriticalLow = prefs.getFloat("crit_h_low", max(0.0f, humLow - 5.0f));
+  humCriticalHigh = prefs.getFloat("crit_h_high", min(100.0f, humHigh + 5.0f));
   sendIntervalS = prefs.getInt("send_s", sendIntervalS);
   displayStandbyMin = prefs.getInt("standby_m", displayStandbyMin);
   buzzerEnabled = prefs.getBool("buzzer_en", buzzerEnabled);
@@ -1000,6 +1004,10 @@ void saveLocalConfig() {
   prefs.putFloat("hum_high", humHigh);
   prefs.putFloat("hyst_c", hystC);
   prefs.putFloat("hyst_hum", hystHum);
+  prefs.putFloat("crit_t_low", tempCriticalLowC);
+  prefs.putFloat("crit_t_high", tempCriticalHighC);
+  prefs.putFloat("crit_h_low", humCriticalLow);
+  prefs.putFloat("crit_h_high", humCriticalHigh);
   prefs.putInt("send_s", sendIntervalS);
   prefs.putInt("standby_m", displayStandbyMin);
   prefs.putBool("buzzer_en", buzzerEnabled);
@@ -3414,7 +3422,7 @@ void advanceNormalDisplayPage() {
 }
 
 void displayAlertPage(float temp, float humidity) {
-  String detail = "A aproximar do limite";
+  String detail = "Fora do intervalo ALERT";
 
   if (activeAlertMask & 0x01) {
     detail = String("Temp ") + String(temp, 1) + " / max " + String(tempHighC, 1);
@@ -3446,19 +3454,19 @@ void displayAlarmPage(float temp, float humidity) {
   if (mask & 0x01) {
     reasonText = "Temp alta";
     valueText = String(temp, 1) + " C";
-    limitText = String("Limite max ") + String(tempHighC, 1) + " C";
+    limitText = String("Critico max ") + String(tempCriticalHighC, 1) + " C";
   } else if (mask & 0x02) {
     reasonText = "Temp baixa";
     valueText = String(temp, 1) + " C";
-    limitText = String("Limite min ") + String(tempLowC, 1) + " C";
+    limitText = String("Critico min ") + String(tempCriticalLowC, 1) + " C";
   } else if (mask & 0x04) {
     reasonText = "Hum alta";
     valueText = String(humidity, 0) + " %RH";
-    limitText = String("Limite max ") + String(humHigh, 0) + " %RH";
+    limitText = String("Critico max ") + String(humCriticalHigh, 0) + " %RH";
   } else if (mask & 0x08) {
     reasonText = "Hum baixa";
     valueText = String(humidity, 0) + " %RH";
-    limitText = String("Limite min ") + String(humLow, 0) + " %RH";
+    limitText = String("Critico min ") + String(humCriticalLow, 0) + " %RH";
   }
 
   String elapsedText = formatAlarmStartText();
@@ -3487,7 +3495,7 @@ void displayAlarmPage(float temp, float humidity) {
     display.setFont(&FreeSansBold12pt7b);
     display.setTextColor(TFT_TEXT, bgColor);
     display.setCursor(34, 40);
-    display.print(alarmAcked ? "ACK" : "ALARME");
+    display.print(alarmAcked ? "CRITICAL ACK" : "CRITICAL");
 
     display.drawFastHLine(34, 60, 212, alarmColor);
 
@@ -3559,7 +3567,7 @@ void displayTemp(float temp, float humidity) {
     statusText = "SETUP";
   } else if (alarmActive) {
     statusColor = TFT_DANGER;
-    statusText = alarmAcked ? "ACK" : "ALARM";
+    statusText = alarmAcked ? "CRITICAL ACK" : "CRITICAL";
   } else if (state == SysState::ALERT) {
     statusColor = TFT_WARN;
     statusText = "ALERTA";
@@ -3700,6 +3708,15 @@ void appendJsonEscapedString(String &target, const String &value) {
   }
 }
 
+String telemetryNumber(float value) {
+  if (!isfinite(value)) return "null";
+  char encoded[24];
+  // Nine significant digits preserve a float32 through JSON round-trip.
+  // Display rounding must never alter a value used by backend alarms.
+  snprintf(encoded, sizeof(encoded), "%.9g", static_cast<double>(value));
+  return String(encoded);
+}
+
 String buildTemperatureJson(const Reading &reading) {
   unsigned long sampleAgeS = 0;
   unsigned long nowMs = millis();
@@ -3719,21 +3736,21 @@ String buildTemperatureJson(const Reading &reading) {
 
   String json = "{";
   json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
-  json += "\"temperature\":" + String(reading.temperature, 1) + ",";
-  json += "\"humidity\":" + String(reading.humidity, 1);
+  json += "\"temperature\":" + telemetryNumber(reading.temperature) + ",";
+  json += "\"humidity\":" + telemetryNumber(reading.humidity);
   json += ",\"sensor_semantics_version\":" + String(reading.sensorSemanticsVersion);
   if (reading.sensorSemanticsVersion >= SENSOR_SEMANTICS_SHT30_PRIMARY) {
     json += ",\"internal_temperature\":";
-    json += reading.secondarySensorOk ? String(reading.secondaryTemperature, 1) : String("null");
+    json += reading.secondarySensorOk ? telemetryNumber(reading.secondaryTemperature) : String("null");
     json += ",\"internal_humidity\":";
-    json += reading.secondarySensorOk ? String(reading.secondaryHumidity, 1) : String("null");
+    json += reading.secondarySensorOk ? telemetryNumber(reading.secondaryHumidity) : String("null");
     json += ",\"internal_sensor_ok\":" + String(reading.secondarySensorOk ? "true" : "false");
   } else {
     // Records captured by pre-v2 firmware keep their original meaning.
     json += ",\"exterior_temperature\":";
-    json += reading.secondarySensorOk ? String(reading.secondaryTemperature, 1) : String("null");
+    json += reading.secondarySensorOk ? telemetryNumber(reading.secondaryTemperature) : String("null");
     json += ",\"exterior_humidity\":";
-    json += reading.secondarySensorOk ? String(reading.secondaryHumidity, 1) : String("null");
+    json += reading.secondarySensorOk ? telemetryNumber(reading.secondaryHumidity) : String("null");
     json += ",\"exterior_sensor_ok\":" + String(reading.secondarySensorOk ? "true" : "false");
   }
   json += ",\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\"";
@@ -3808,6 +3825,7 @@ String buildTemperatureJson(const Reading &reading) {
   json += ",\"memory\":{\"ok\":" + String(ESP.getFreeHeap() > 40000 ? "true" : "false") + ",\"health_state\":\"" + String(ESP.getFreeHeap() > 40000 ? "HEALTHY" : "DEGRADED") + "\",\"diagnostic_confidence\":\"OBSERVED\",\"diagnostic_scope\":\"runtime_metric\",\"label\":\"Memoria ESP32\",\"free_heap\":" + String(ESP.getFreeHeap()) + "}";
   json += "}}";
   json += ",\"wifi_connected\":" + String(isWifiConnected() ? "true" : "false");
+  json += ",\"applied_config_version\":" + String(configVersion);
   json += ",\"device_status\":\"" + String(reading.capturedOffline ? "no_wifi" : currentDeviceStatus()) + "\"";
   json += ",\"reset_reason\":\"" + resetReasonText + "\"";
   json += "}";
@@ -4330,6 +4348,33 @@ bool fetchRemoteConfig() {
   }
 
   JsonObject config = doc["config"];
+  int newVersion = doc["config_version"] | 0;
+  const float nextTempLowC = config["temp_low_c"] | tempLowC;
+  const float nextTempHighC = config["temp_high_c"] | tempHighC;
+  const float nextHumLow = config["hum_low"] | humLow;
+  const float nextHumHigh = config["hum_high"] | humHigh;
+  const float nextHystC = config["hyst_c"] | hystC;
+  const float nextHystHum = config["hyst_hum"] | hystHum;
+  const char* processKeys[] = {"temp_low_c", "temp_high_c", "hum_low", "hum_high", "hyst_c", "hyst_hum", "temp_critical_low_c", "temp_critical_high_c", "hum_critical_low", "hum_critical_high"};
+  for (const char* key : processKeys) {
+    if (!config[key].isNull() && !config[key].is<float>()) {
+      Serial.println("Config rejeitada: limite nao numerico; configuracao anterior preservada.");
+      return false;
+    }
+  }
+  const float nextTempCriticalLowC = config["temp_critical_low_c"] | (nextTempLowC - 2.0f);
+  const float nextTempCriticalHighC = config["temp_critical_high_c"] | (nextTempHighC + 2.0f);
+  const float nextHumCriticalLow = config["hum_critical_low"] | max(0.0f, nextHumLow - 5.0f);
+  const float nextHumCriticalHigh = config["hum_critical_high"] | min(100.0f, nextHumHigh + 5.0f);
+  if (!isfinite(nextTempCriticalLowC) || !isfinite(nextTempCriticalHighC) ||
+      !isfinite(nextHumCriticalLow) || !isfinite(nextHumCriticalHigh) ||
+      !(nextTempCriticalLowC <= nextTempLowC && nextTempLowC < nextTempHighC && nextTempHighC <= nextTempCriticalHighC) ||
+      !(0 <= nextHumCriticalLow && nextHumCriticalLow <= nextHumLow && nextHumLow < nextHumHigh && nextHumHigh <= nextHumCriticalHigh && nextHumCriticalHigh <= 100) ||
+      !(nextHystC >= 0 && 2 * nextHystC < nextTempHighC - nextTempLowC) ||
+      !(nextHystHum >= 0 && 2 * nextHystHum < nextHumHigh - nextHumLow)) {
+    Serial.println("Config rejeitada: ordem dos limites/histerese invalida; configuracao anterior preservada.");
+    return false;
+  }
   JsonObject maintenance = config["maintenance"];
   String nextMaintenanceState = maintenance["maintenance_state"] | "INACTIVE";
   nextMaintenanceState.toUpperCase();
@@ -4355,23 +4400,22 @@ bool fetchRemoteConfig() {
     }
   }
 
-  int newVersion = doc["config_version"] | 0;
-  const float nextTempLowC = config["temp_low_c"] | tempLowC;
-  const float nextTempHighC = config["temp_high_c"] | tempHighC;
-  const float nextHumLow = config["hum_low"] | humLow;
-  const float nextHumHigh = config["hum_high"] | humHigh;
-  const float nextHystC = config["hyst_c"] | hystC;
-  const float nextHystHum = config["hyst_hum"] | hystHum;
+
   const int nextSendIntervalS = config["send_interval_s"] | sendIntervalS;
   const int nextDisplayStandbyMin = config["display_standby_min"] | displayStandbyMin;
   const bool nextBuzzerEnabled = config["buzzer_enabled"] | buzzerEnabled;
-  const bool configValuesChanged =
+  const bool processConfigChanged =
+    fabsf(nextTempCriticalLowC - tempCriticalLowC) > 0.001f ||
+    fabsf(nextTempCriticalHighC - tempCriticalHighC) > 0.001f ||
+    fabsf(nextHumCriticalLow - humCriticalLow) > 0.001f ||
+    fabsf(nextHumCriticalHigh - humCriticalHigh) > 0.001f ||
     fabsf(nextTempLowC - tempLowC) > 0.001f ||
     fabsf(nextTempHighC - tempHighC) > 0.001f ||
     fabsf(nextHumLow - humLow) > 0.001f ||
     fabsf(nextHumHigh - humHigh) > 0.001f ||
     fabsf(nextHystC - hystC) > 0.001f ||
-    fabsf(nextHystHum - hystHum) > 0.001f ||
+    fabsf(nextHystHum - hystHum) > 0.001f;
+  const bool configValuesChanged = processConfigChanged ||
     nextSendIntervalS != sendIntervalS ||
     nextDisplayStandbyMin != displayStandbyMin ||
     nextBuzzerEnabled != buzzerEnabled;
@@ -4381,6 +4425,11 @@ bool fetchRemoteConfig() {
     return true;
   }
 
+  tempCriticalLowC = nextTempCriticalLowC;
+  tempCriticalHighC = nextTempCriticalHighC;
+  humCriticalLow = nextHumCriticalLow;
+  humCriticalHigh = nextHumCriticalHigh;
+  if (processConfigChanged) { activeAlarmMask = 0; activeAlertMask = 0; }
   tempLowC = nextTempLowC;
   tempHighC = nextTempHighC;
   humLow = nextHumLow;
@@ -4400,6 +4449,7 @@ bool fetchRemoteConfig() {
   sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
   oledStandbyMs = (unsigned long)displayStandbyMin * 60UL * 1000UL;
   configVersion = newVersion;
+  lastHeartbeatMs = 0;
 
   saveLocalConfig();
 
@@ -4418,7 +4468,7 @@ bool fetchRemoteConfig() {
 // Buzzer passivo: tom PWM não bloqueante, apenas em alarme sem ACK.
 void updateBuzzer() {
   static uint16_t currentFrequency = 0;
-  const bool shouldSound = buzzerEnabled && !maintenanceModeActive && alarmActive && !alarmAcked;
+  const bool shouldSound = buzzerEnabled && !maintenanceModeActive && primarySensorHealthy && alarmActive && !alarmAcked;
   const unsigned long phase = millis() % 1800UL;
   uint16_t targetFrequency = 0;
 
@@ -4516,70 +4566,21 @@ void updateLedPatterns() {
 }
 
 uint8_t computeAlarmMask(float temperature, float humidity) {
-  uint8_t mask = alarmActive ? activeAlarmMask : 0;
-
-  if (mask & 0x01) {
-    if (temperature <= tempHighC - hystC) mask &= ~0x01;
-  } else if (temperature >= tempHighC) {
-    mask |= 0x01;
-  }
-
-  if (mask & 0x02) {
-    if (temperature >= tempLowC + hystC) mask &= ~0x02;
-  } else if (temperature <= tempLowC) {
-    mask |= 0x02;
-  }
-
-  if (mask & 0x04) {
-    if (humidity <= humHigh - hystHum) mask &= ~0x04;
-  } else if (humidity >= humHigh) {
-    mask |= 0x04;
-  }
-
-  if (mask & 0x08) {
-    if (humidity >= humLow + hystHum) mask &= ~0x08;
-  } else if (humidity <= humLow) {
-    mask |= 0x08;
-  }
-
+  uint8_t previous = alarmActive ? activeAlarmMask : 0;
+  uint8_t mask = 0;
+  if (temperature > tempCriticalHighC - ((previous & 0x01) ? hystC : 0)) mask |= 0x01;
+  if (temperature < tempCriticalLowC + ((previous & 0x02) ? hystC : 0)) mask |= 0x02;
+  if (humidity > humCriticalHigh - ((previous & 0x04) ? hystHum : 0)) mask |= 0x04;
+  if (humidity < humCriticalLow + ((previous & 0x08) ? hystHum : 0)) mask |= 0x08;
   return mask;
 }
 
 uint8_t computeAlertMask(float temperature, float humidity) {
-  uint8_t mask = activeAlertMask;
-
-  if (temperature >= tempHighC) {
-    mask &= ~0x01;
-  } else if (mask & 0x01) {
-    if (temperature < tempHighC - TEMP_ALERT_RELEASE_MARGIN_C) mask &= ~0x01;
-  } else if (temperature >= tempHighC - TEMP_ALERT_MARGIN_C) {
-    mask |= 0x01;
-  }
-
-  if (temperature <= tempLowC) {
-    mask &= ~0x02;
-  } else if (mask & 0x02) {
-    if (temperature > tempLowC + TEMP_ALERT_RELEASE_MARGIN_C) mask &= ~0x02;
-  } else if (temperature <= tempLowC + TEMP_ALERT_MARGIN_C) {
-    mask |= 0x02;
-  }
-
-  if (humidity >= humHigh) {
-    mask &= ~0x04;
-  } else if (mask & 0x04) {
-    if (humidity < humHigh - HUM_ALERT_RELEASE_MARGIN) mask &= ~0x04;
-  } else if (humidity >= humHigh - HUM_ALERT_MARGIN) {
-    mask |= 0x04;
-  }
-
-  if (humidity <= humLow) {
-    mask &= ~0x08;
-  } else if (mask & 0x08) {
-    if (humidity > humLow + HUM_ALERT_RELEASE_MARGIN) mask &= ~0x08;
-  } else if (humidity <= humLow + HUM_ALERT_MARGIN) {
-    mask |= 0x08;
-  }
-
+  uint8_t mask = 0;
+  if (temperature > tempHighC - ((activeAlertMask & 0x01) ? hystC : 0)) mask |= 0x01;
+  if (temperature < tempLowC + ((activeAlertMask & 0x02) ? hystC : 0)) mask |= 0x02;
+  if (humidity > humHigh - ((activeAlertMask & 0x04) ? hystHum : 0)) mask |= 0x04;
+  if (humidity < humLow + ((activeAlertMask & 0x08) ? hystHum : 0)) mask |= 0x08;
   return mask;
 }
 
@@ -4605,16 +4606,15 @@ String alarmMaskToText(uint8_t mask) {
 
 void updateAlarmAndState(float temperature, float humidity) {
   if (!primarySensorHealthy) {
-    activeAlertMask = 0;
     setState(SysState::SENSOR_FAIL);
     return;
   }
 
+  activeAlertMask = computeAlertMask(temperature, humidity);
   uint8_t nextAlarmMask = computeAlarmMask(temperature, humidity);
   uint8_t newAlarmMask = alarmActive ? (nextAlarmMask & ~activeAlarmMask) : nextAlarmMask;
 
   if (nextAlarmMask != 0) {
-    activeAlertMask = 0;
     if (!alarmActive || newAlarmMask != 0) {
       alarmActive = true;
       alarmAcked = false;
@@ -4678,7 +4678,6 @@ void updateAlarmAndState(float temperature, float humidity) {
     return;
   }
 
-  activeAlertMask = computeAlertMask(temperature, humidity);
   if (isDeviceCommunicationOffline()) {
     setState(SysState::NO_WIFI);
   } else {
@@ -4835,7 +4834,7 @@ void loop() {
 
   unsigned long now = millis();
 
-  if (!userInteractionInProgress() && (now - lastSensorRead >= sensorReadInterval || isnan(lastTemperature) || isnan(lastHumidity))) {
+  if (!userInteractionInProgress() && (now - lastSensorRead >= sensorReadInterval)) {
     lastSensorRead = now;
 
     float internalT = dhtInterior.readTemperature();
@@ -4843,7 +4842,7 @@ void loop() {
     float ambientT = sht30Ambient.readTemperature();
     float ambientH = sht30Ambient.readHumidity();
 
-    if (!isnan(internalT) && !isnan(internalH)) {
+    if (isfinite(internalT) && isfinite(internalH) && internalH >= 0 && internalH <= 100) {
       lastInternalTemperature = internalT;
       lastInternalHumidity = internalH;
       internalSensorHealthy = true;
@@ -4861,10 +4860,14 @@ void loop() {
       }
     }
 
-    if (!isnan(ambientT) && !isnan(ambientH)) {
+    if (isfinite(ambientT) && isfinite(ambientH) && ambientH >= 0 && ambientH <= 100) {
       lastTemperature = ambientT;
       lastHumidity = ambientH;
       primarySensorHealthy = true;
+      if (primarySensorFailCount > 0) {
+        lastHeartbeatMs = 0;
+        Serial.println("SHT30 recuperado; estado reavaliado com leitura valida.");
+      }
       primarySensorFailCount = 0;
     } else {
       lastTemperature = NAN;
@@ -4874,15 +4877,8 @@ void loop() {
       if (primarySensorFailCount == 1) {
         lastHeartbeatMs = 0;
         activeAlertMask = 0;
-        activeAlarmMask = 0;
-        alarmActive = false;
-        alarmAcked = false;
-        alarmStartedMs = 0;
-        alarmStartedEpoch = 0;
-        prefs.remove("alarm_epoch");
-        alarmReasonText = "";
-        alarmEventTimeText = "";
-        alarmAckTimeText = "";
+        // Missing evidence cannot resolve an alarm or erase its ACK/history.
+        // The next valid sample evaluates the existing hysteresis state.
       }
       setState(SysState::SENSOR_FAIL);
       refreshCurrentDisplay();
