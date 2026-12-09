@@ -1,5 +1,5 @@
 // =====================================================
-// SmartTempSystems - STS Cold V2.10 TFT + DHT22 + SHT30
+// SmartTempSystems - STS Cold V2.12-STAGING TFT + DHT22 + SHT30
 // ESP32 + DHT22 interior + SHT30 ambiente + ST7789 TFT + RGB Button + Buzzer
 //
 // Features:
