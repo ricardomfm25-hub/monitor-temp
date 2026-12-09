@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { createClient } from "../../utils/supabase/client";
 import { FirmwareVersionBadge } from "../components/FirmwareVersionBadge";
 import { APP_VERSION_LABEL } from "../version";
+import EnvironmentBadge from "../components/EnvironmentBadge";
+import { isHiddenFromOperationalView } from "../environment";
 
 function toInputValue(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
@@ -339,7 +341,9 @@ export default function AdminPage() {
       }
 
       const safeUsers = profiles || [];
-      const safeDevices = devicesData || [];
+      const safeDevices = (devicesData || []).filter(
+        (item) => !isHiddenFromOperationalView(item)
+      );
       const safeAccesses = accessData || [];
 
       setProfile(profileData);
@@ -1243,7 +1247,10 @@ export default function AdminPage() {
       <div style={styles.container}>
         <div style={styles.headerBar}>
           <div style={styles.header}>
-            <h1 style={styles.title}>STS Admin {APP_VERSION_LABEL}</h1>
+            <h1 style={{ ...styles.title, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              STS Admin {APP_VERSION_LABEL}
+              <EnvironmentBadge />
+            </h1>
             <div style={styles.versionBadge}>
               <FirmwareVersionBadge
                 value={

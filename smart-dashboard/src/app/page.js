@@ -11,6 +11,8 @@ import { useRouter } from "next/navigation";
 import { createClient } from "../utils/supabase/client";
 import { FirmwareVersionBadge } from "./components/FirmwareVersionBadge";
 import { APP_VERSION_LABEL } from "./version";
+import EnvironmentBadge from "./components/EnvironmentBadge";
+import { isHiddenFromOperationalView } from "./environment";
 import {
   BarChart3,
   Bell,
@@ -4665,7 +4667,9 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
           throw new Error("Não foi possível carregar a lista de dispositivos.");
         }
 
-        const safeDevices = devicesData || [];
+        const safeDevices = (devicesData || []).filter(
+          (item) => !isHiddenFromOperationalView(item)
+        );
         const nextSelectedDeviceId = getBestInitialDeviceId(safeDevices, selectedDeviceId);
 
         const coverage = historyCoverageRef.current;
@@ -6061,7 +6065,10 @@ function downloadPdfReport() {
             </div>
 
             <div style={styles.entryHeaderMain}>
-              <div style={styles.deviceHeaderKicker}>{STS_PRODUCT.product}</div>
+              <div style={{ ...styles.deviceHeaderKicker, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {STS_PRODUCT.product}
+                <EnvironmentBadge />
+              </div>
               <h1 style={styles.entryHeaderTitle}>{t("chooseTitle")}</h1>
             </div>
 
@@ -6143,7 +6150,10 @@ function downloadPdfReport() {
 
           <div style={{ ...styles.deviceHeaderMain, ...(isMobile ? styles.deviceHeaderMainMobile : {}) }}>
             <div>
-              <div style={styles.deviceHeaderKicker}>{STS_PRODUCT.product}</div>
+              <div style={{ ...styles.deviceHeaderKicker, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {STS_PRODUCT.product}
+                <EnvironmentBadge />
+              </div>
               <div style={styles.headerBreadcrumb}>
                 {headerBreadcrumbParts.map((part, index) => (
                   <span key={`${part}-${index}`} style={styles.headerBreadcrumbItem}>

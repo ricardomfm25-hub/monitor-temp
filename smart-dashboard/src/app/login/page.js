@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "../../utils/supabase/client";
+import EnvironmentBadge from "../components/EnvironmentBadge";
 
 function LoginPageContent() {
   const router = useRouter();
@@ -109,7 +110,10 @@ function LoginPageContent() {
     <main style={styles.page}>
       <div style={styles.card}>
         <div style={styles.header}>
-          <div style={styles.badge}>Smart Temp Systems</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={styles.badge}>Smart Temp Systems</div>
+            <EnvironmentBadge />
+          </div>
           <h1 style={styles.title}>STS Dashboard</h1>
           <p style={styles.subtitle}>Entrar para aceder à monitorização</p>
         </div>
