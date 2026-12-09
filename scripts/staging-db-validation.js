@@ -175,7 +175,7 @@ async function main() {
     }
     if (action === "migration-file") {
       const filename = path.basename(String(process.argv[3] || ""));
-      if (!/^\d{8}_\d{2}_[a-z0-9_]+\.sql$/.test(filename)) {
+      if (!/^(?:\d{8}_\d{2}|\d{14})_[a-z0-9_]+\.sql$/.test(filename)) {
         throw new Error("invalid_migration_filename");
       }
       await runSqlFiles(client, "supabase/migrations", [filename]);
@@ -187,6 +187,7 @@ async function main() {
         "core_state_foundation_test.sql",
         "data_architecture_test.sql",
         "profile_authorization_guard_test.sql",
+        "core_v1_reliability_test.sql",
       ];
       await runSqlFiles(client, "supabase/tests", tests);
       return;

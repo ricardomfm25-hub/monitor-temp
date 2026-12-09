@@ -4754,9 +4754,9 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
           ? {
               ...baseDeviceData,
               last_temperature:
-                overviewData?.temperature ?? baseDeviceData?.last_temperature ?? null,
+                overviewData ? overviewData.temperature ?? null : baseDeviceData?.last_temperature ?? null,
               last_humidity:
-                overviewData?.humidity ?? baseDeviceData?.last_humidity ?? null,
+                overviewData ? overviewData.humidity ?? null : baseDeviceData?.last_humidity ?? null,
               sensor_semantics_version:
                 overviewData?.sensor_semantics_version ??
                 baseDeviceData?.config?.sensor_semantics_version ??
