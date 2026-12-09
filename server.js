@@ -4548,6 +4548,17 @@ app.post("/api/temperature", async (req, res) => {
         deviceUpdateError = error;
         console.error("Erro ao atualizar device. A tentar fallback:", error);
       }
+
+      // Core-owned config keys (diagnostics, firmware, sensor semantics,
+      // environments) are merged atomically; user settings are left alone.
+      if (!deviceUpdateError && incomingFirmwareVersion) {
+        const { error: configPatchError } = await patchDeviceConfig(
+          device_id,
+          baseDeviceRow.config,
+          _telemetryConfig
+        );
+        if (configPatchError) deviceUpdateError = configPatchError;
+      }
     } else {
       const { error } = await supabase
         .from("devices")
