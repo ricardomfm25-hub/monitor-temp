@@ -3215,6 +3215,35 @@ async function sendAckConfirmedEmail({
   });
 }
 
+// -------------------- DEVICE CONFIG OWNERSHIP --------------------
+// devices.config mixes user settings (limits, hysteresis, intervals, buzzer),
+// written by the dashboard, with Core-owned keys (diagnostics, alert_state,
+// firmware_version, ...). Core must never write back a stale copy of the user
+// settings it read earlier, so it sends only the top-level keys it actually
+// changed and the database merges them atomically (config || patch).
+function sameJsonValue(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function diffConfigKeys(baseConfig, nextConfig) {
+  const base = baseConfig || {};
+  const patch = {};
+  for (const [key, value] of Object.entries(nextConfig || {})) {
+    if (!sameJsonValue(base[key], value)) patch[key] = value;
+  }
+  return patch;
+}
+
+async function patchDeviceConfig(deviceId, baseConfig, nextConfig) {
+  const patch = diffConfigKeys(baseConfig, nextConfig);
+  if (!deviceId || !Object.keys(patch).length) return { error: null, patchedKeys: [] };
+  const { error } = await supabase.rpc("sts_patch_device_config", {
+    p_device_code: deviceId,
+    p_patch: patch,
+  });
+  return { error, patchedKeys: error ? [] : Object.keys(patch) };
+}
+
 // -------------------- DEVICE UPDATE --------------------
 async function updateDeviceConfigAndStatus(
   deviceRow,
@@ -3230,7 +3259,6 @@ async function updateDeviceConfigAndStatus(
     updated_at: nowIso(),
   };
 
-  if (configPatch) payload.config = configPatch;
   if (status !== null) payload.status = status;
   if (last_seen !== undefined) payload.last_seen = last_seen;
   if (last_temperature !== undefined) payload.last_temperature = last_temperature;
@@ -3243,6 +3271,20 @@ async function updateDeviceConfigAndStatus(
 
   if (error) {
     console.error("Erro ao atualizar devices:", error);
+  }
+
+  // configPatch is a full config derived from deviceRow; only the keys Core
+  // changed relative to that row are merged, so user settings saved in the
+  // meantime are kept.
+  if (configPatch) {
+    const { error: configError } = await patchDeviceConfig(
+      deviceRow.device_id,
+      deviceRow.config,
+      configPatch
+    );
+    if (configError) {
+      console.error("Erro ao atualizar config do dispositivo:", configError);
+    }
   }
 }
 
@@ -3977,6 +4019,7 @@ app.post("/api/device/heartbeat", async (req, res) => {
         device_id: _deviceId,
         name: _name,
         location: _location,
+        config: _heartbeatConfig,
         config_version: _configVersion,
         ...updatePayload
       } = heartbeatPayload;
@@ -3987,7 +4030,6 @@ app.post("/api/device/heartbeat", async (req, res) => {
           status: heartbeatPayload.status,
           last_seen: currentNowIso,
           updated_at: currentNowIso,
-          config: nextConfig,
         },
         {
           status: heartbeatPayload.status,
@@ -4012,6 +4054,17 @@ app.post("/api/device/heartbeat", async (req, res) => {
         }
         heartbeatError = error;
         console.error("Erro no heartbeat. A tentar fallback:", error);
+      }
+
+      if (!heartbeatError) {
+        const { error: configPatchError } = await patchDeviceConfig(
+          device_id,
+          baseDeviceRow.config,
+          nextConfig
+        );
+        if (configPatchError) {
+          console.error("Erro ao gravar diagnosticos no heartbeat:", configPatchError);
+        }
       }
     } else {
       const { error } = await supabase
@@ -4450,20 +4503,18 @@ app.post("/api/temperature", async (req, res) => {
     let deviceUpdateError = null;
 
     if (existingDeviceRow) {
-      const { device_id: _deviceId, name: _name, location: _location, config: nextConfig, config_version: _configVersion, ...updatePayload } =
+      const { device_id: _deviceId, name: _name, location: _location, config: _telemetryConfig, config_version: _configVersion, ...updatePayload } =
         upsertPayload;
       const updateAttempts = [
         updatePayload,
         {
           ...updatePayload,
           firmware_version: undefined,
-          ...(incomingFirmwareVersion ? { config: nextConfig } : {}),
         },
         {
           ...updatePayload,
           firmware_version: undefined,
           status: undefined,
-          ...(incomingFirmwareVersion ? { config: nextConfig } : {}),
         },
         {
           last_seen: currentNowIso,

@@ -17,6 +17,11 @@ const NUMERIC_FIELDS = [
 
 const MIN_SEND_INTERVAL_SECONDS = 60;
 const MAX_SEND_INTERVAL_SECONDS = 15 * 60;
+// Official decisions of 08/12/2026: display standby is configurable up to
+// 10 min, and "offline" is never declared before 3 telemetry intervals.
+const MIN_DISPLAY_STANDBY_MIN = 1;
+const MAX_DISPLAY_STANDBY_MIN = 10;
+const OFFLINE_MIN_TELEMETRY_INTERVALS = 3;
 const TECHNICAL_FIELDS = [
   "hyst_c",
   "hyst_hum",
@@ -131,12 +136,22 @@ function validateConfig(config) {
     );
   }
 
-  if (config.display_standby_min < 0) {
-    errors.push("O standby do display não pode ser negativo.");
+  if (
+    config.display_standby_min < MIN_DISPLAY_STANDBY_MIN ||
+    config.display_standby_min > MAX_DISPLAY_STANDBY_MIN
+  ) {
+    errors.push(
+      `O standby do ecrã deve estar entre ${MIN_DISPLAY_STANDBY_MIN} e ${MAX_DISPLAY_STANDBY_MIN} minutos.`
+    );
   }
 
-  if (config.offline_alert_after_min < 1) {
-    errors.push("A falha de comunicacao deve ser pelo menos 1 minuto.");
+  const minOfflineMinutes = Math.ceil(
+    (OFFLINE_MIN_TELEMETRY_INTERVALS * config.send_interval_s) / 60
+  );
+  if (config.offline_alert_after_min < minOfflineMinutes) {
+    errors.push(
+      `O tempo até "offline" deve ser pelo menos ${minOfflineMinutes} min (3 vezes o intervalo de envio).`
+    );
   }
 
   return errors;
