@@ -2580,6 +2580,20 @@ function buildDeviceHierarchy(devices, profile, language = "pt") {
   }));
 }
 
+function readRequestedDeviceId() {
+  if (typeof window === "undefined") return null;
+  const value = new URLSearchParams(window.location.search).get("device");
+  return value ? value.trim().slice(0, 80) : null;
+}
+
+function clearRequestedDeviceParam() {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("device")) return;
+  url.searchParams.delete("device");
+  window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
 function getBestInitialDeviceId(devices, currentSelectedId) {
   const safeDevices = devices || [];
   if (!safeDevices.length) return null;
@@ -4372,6 +4386,9 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
   const [devicePermissions, setDevicePermissions] = useState([]);
   const [devices, setDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState(null);
+  // Device asked for in the link (?device=ID, from the QR code on the device).
+  // Read once, then removed from the address bar.
+  const requestedDeviceRef = useRef(undefined);
   const [device, setDevice] = useState(null);
   const [readings, setReadings] = useState([]);
   const [alerts, setAlerts] = useState([]);
@@ -4671,7 +4688,18 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
         const safeDevices = (devicesData || []).filter(
           (item) => !isHiddenFromOperationalView(item)
         );
-        const nextSelectedDeviceId = getBestInitialDeviceId(safeDevices, selectedDeviceId);
+        if (requestedDeviceRef.current === undefined) {
+          requestedDeviceRef.current = readRequestedDeviceId();
+        }
+        const requestedDeviceId = requestedDeviceRef.current;
+        const nextSelectedDeviceId = getBestInitialDeviceId(
+          safeDevices,
+          selectedDeviceId || requestedDeviceId
+        );
+        if (requestedDeviceId) {
+          requestedDeviceRef.current = null;
+          clearRequestedDeviceParam();
+        }
 
         const coverage = historyCoverageRef.current;
         const sameHistoryDevice = coverage.deviceId === nextSelectedDeviceId;

@@ -1,5 +1,5 @@
 // =====================================================
-// SmartTempSystems - STS Cold V2.12-STAGING TFT + DHT22 + SHT30
+// SmartTempSystems - STS Cold V2.13-STAGING TFT + DHT22 + SHT30
 // ESP32 + DHT22 interior + SHT30 ambiente + ST7789 TFT + RGB Button + Buzzer
 //
 // Features:
@@ -59,7 +59,7 @@
 static_assert(STS_ALLOW_INSECURE_TLS == 0, "Insecure TLS is forbidden for STS staging firmware");
 
 #define DEVICE_ID STS_DEVICE_ID
-#define FIRMWARE_VERSION "V2.12-STAGING"
+#define FIRMWARE_VERSION "V2.13-STAGING"
 // A versao e definida apenas aqui e segue em todas as telemetrias,
 // incluindo leituras recuperadas da fila offline.
 static_assert(sizeof(FIRMWARE_VERSION) > 1, "FIRMWARE_VERSION must not be empty");
@@ -179,7 +179,11 @@ const int WIFI_WEAK_RSSI_DBM = -75;
 // ========================
 const char* backendBaseUrl = STS_BACKEND_BASE_URL;
 const char* dashboardUrl = STS_DASHBOARD_URL;
-const char* dashboardQrText = STS_DASHBOARD_QR_TEXT;
+// QR do ecra: abre a pagina deste equipamento na dashboard
+// (<STS_DASHBOARD_URL>/d/<DEVICE_ID>). Montado no arranque.
+String dashboardQrUrl = "";
+const char* dashboardQrText = "";
+const uint8_t DASHBOARD_QR_MAX_VERSION = 4;  // 33x33, ate 78 caracteres
 const char* temperatureUrl = STS_BACKEND_BASE_URL "/api/temperature";
 const char* heartbeatUrl = STS_BACKEND_BASE_URL "/api/device/heartbeat";
 const char* DEVICE_API_TOKEN = STS_DEVICE_API_TOKEN;
@@ -559,7 +563,7 @@ struct QrDrawContext {
 struct CachedQrCode {
   bool ready;
   uint8_t size;
-  uint32_t rows[29];
+  uint64_t rows[33];
 };
 
 QrDrawContext qrDrawContext = {0, 0, 1};
@@ -626,6 +630,7 @@ void drawCleanTechSpinner(int16_t cx, int16_t cy, uint8_t frame, uint16_t accent
 void displayNoticeScreen(const char* title, const char* subtitle);
 void displaySetupQrScreen();
 void displayDashboardQrScreen();
+void buildDashboardQrUrl();
 void drawQrCode(const char* text, uint8_t qrVersion, int16_t x, int16_t y, uint8_t scale);
 void ensureCachedQrCode(const char* text, uint8_t qrVersion, CachedQrCode &cache);
 void drawCachedQrCode(const char* text, uint8_t qrVersion, int16_t x, int16_t y, uint8_t scale, CachedQrCode &cache);
@@ -867,7 +872,7 @@ void processButtonInterruptEvents() {
   bool wasDisplaySleeping = buttonPressWokeDisplay || !oledOn || oledStandbyBlank;
   buttonPressWokeDisplay = false;
   wakeDisplayByUser();
-  if (!wasDisplaySleeping && (state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI)) {
+  if (!wasDisplaySleeping && (state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI || state == SysState::SENSOR_FAIL)) {
     advanceNormalDisplayPage();
   } else if (!wasDisplaySleeping && state == SysState::SETUP_WIFI) {
     advanceSetupDisplayPage();
@@ -1728,7 +1733,7 @@ void handleButton() {
           bool wasDisplaySleeping = buttonPressWokeDisplay || !oledOn || oledStandbyBlank;
           buttonPressWokeDisplay = false;
           wakeDisplayByUser();
-          if (!wasDisplaySleeping && (state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI)) {
+          if (!wasDisplaySleeping && (state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI || state == SysState::SENSOR_FAIL)) {
             advanceNormalDisplayPage();
           } else if (!wasDisplaySleeping && state == SysState::SETUP_WIFI) {
             advanceSetupDisplayPage();
@@ -2939,9 +2944,9 @@ void drawCachedQrCode(const char* text, uint8_t qrVersion, int16_t x, int16_t y,
   display.fillRect(x, y, qrBoxPx, qrBoxPx, WHITE);
 
   for (uint8_t qrY = 0; qrY < cache.size; qrY++) {
-    uint32_t row = cache.rows[qrY];
+    uint64_t row = cache.rows[qrY];
     for (uint8_t qrX = 0; qrX < cache.size; qrX++) {
-      if (row & (1UL << qrX)) {
+      if (row & (1ULL << qrX)) {
         display.fillRect(
           x + quietZonePx + qrX * scale,
           y + quietZonePx + qrY * scale,
@@ -2959,12 +2964,12 @@ void drawQrCodeCallback(esp_qrcode_handle_t qrcode) {
   int size = esp_qrcode_get_size(qrcode);
 
   if (activeQrCache != nullptr) {
-    activeQrCache->size = min(size, 29);
+    activeQrCache->size = min(size, 33);
     for (int qrY = 0; qrY < activeQrCache->size; qrY++) {
-      uint32_t row = 0;
+      uint64_t row = 0;
       for (int qrX = 0; qrX < activeQrCache->size; qrX++) {
         if (esp_qrcode_get_module(qrcode, qrX, qrY)) {
-          row |= (1UL << qrX);
+          row |= (1ULL << qrX);
         }
       }
       activeQrCache->rows[qrY] = row;
@@ -3094,11 +3099,15 @@ void displayDashboardQrScreen() {
 
   display.drawFastHLine(34, 62, 212, accentColor);
 
-  drawCachedQrCode(dashboardQrText, 1, 82, 82, 5, dashboardQrCache);
+  ensureCachedQrCode(dashboardQrText, DASHBOARD_QR_MAX_VERSION, dashboardQrCache);
+  const int qrModules = (dashboardQrCache.ready ? dashboardQrCache.size : 33) + QR_QUIET_ZONE_MODULES * 2;
+  const uint8_t qrScale = (uint8_t)max(1, min(5, 148 / qrModules));
+  const int16_t qrBoxPx = qrModules * qrScale;
+  drawCachedQrCode(dashboardQrText, DASHBOARD_QR_MAX_VERSION, (SCREEN_WIDTH - qrBoxPx) / 2, 68, qrScale, dashboardQrCache);
 
   display.setFont(&FreeSans9pt7b);
   display.setTextColor(TFT_MUTED, bgColor);
-  display.setCursor(34, 222);
+  display.setCursor(34, 234);
   display.print(footerText);
 
   lastBgColor = bgColor;
@@ -3106,6 +3115,17 @@ void displayDashboardQrScreen() {
   lastFooterText = footerText;
   display.setFont(NULL);
   display.display();
+}
+
+void buildDashboardQrUrl() {
+  String base = String(dashboardUrl);
+  base.trim();
+  if (!base.startsWith("http://") && !base.startsWith("https://")) base = "https://" + base;
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  dashboardQrUrl = base + "/d/" + String(DEVICE_ID);
+  dashboardQrText = dashboardQrUrl.c_str();
+  Serial.print("QR da dashboard: ");
+  Serial.println(dashboardQrUrl);
 }
 
 String formatCurrentTime() {
@@ -3272,8 +3292,19 @@ void displayNormalPage(float temp, float humidity) {
   if (!displayReady) return;
   if (!oledOn || oledStandbyBlank) return;
 
-  if (state == SysState::SENSOR_FAIL || state == SysState::SETUP_WIFI) {
+  if (state == SysState::SETUP_WIFI) {
     displayTemp(temp, humidity);
+    return;
+  }
+
+  if (state == SysState::SENSOR_FAIL) {
+    // Com erro de sensor o QR continua disponivel, para abrir a pagina
+    // do equipamento e ver o diagnostico.
+    if (normalDisplayPage % 2 == 0) {
+      displayTemp(temp, humidity);
+    } else {
+      displayDashboardQrScreen();
+    }
     return;
   }
 
@@ -3402,7 +3433,8 @@ void refreshCurrentDisplay() {
   }
 
   if (state == SysState::SENSOR_FAIL) {
-    displayTemp(NAN, NAN);
+    if (normalDisplayPage % 2 == 1) displayDashboardQrScreen();
+    else displayTemp(NAN, NAN);
     return;
   }
 
@@ -3421,7 +3453,7 @@ void refreshCurrentDisplay() {
 
 void advanceNormalDisplayPage() {
   if (!displayReady) return;
-  if (!(state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI)) return;
+  if (!(state == SysState::NORMAL || state == SysState::ALERT || state == SysState::ALARM || state == SysState::ALARM_ACK || state == SysState::NO_WIFI || state == SysState::SENSOR_FAIL)) return;
 
   unsigned long now = millis();
   if (now - lastPageAdvanceMs < PAGE_ADVANCE_COOLDOWN_MS) return;
@@ -3430,7 +3462,9 @@ void advanceNormalDisplayPage() {
   lastUserActivityMs = now;
   lastInteractiveInputMs = lastUserActivityMs;
 
-  if (state == SysState::NO_WIFI) {
+  if (state == SysState::SENSOR_FAIL) {
+    normalDisplayPage = (normalDisplayPage + 1) % 2;
+  } else if (state == SysState::NO_WIFI) {
     normalDisplayPage = (normalDisplayPage + 1) % 3;
   } else if (alarmActive || state == SysState::ALERT) {
     normalDisplayPage = (normalDisplayPage + 1) % 4;
@@ -3440,7 +3474,10 @@ void advanceNormalDisplayPage() {
   lastDisplay = lastUserActivityMs;
   const unsigned long renderStartMs = millis();
 
-  if (!isnan(lastTemperature) && !isnan(lastHumidity)) {
+  if (state == SysState::SENSOR_FAIL) {
+    if (normalDisplayPage % 2 == 1) displayDashboardQrScreen();
+    else displayTemp(NAN, NAN);
+  } else if (!isnan(lastTemperature) && !isnan(lastHumidity)) {
     displayNormalPage(lastTemperature, lastHumidity);
   } else if (state == SysState::NO_WIFI) {
     displayMainClockScreen();
@@ -4959,12 +4996,15 @@ void setup() {
     Serial.println("SHT30 ambiente nao encontrado no endereco I2C 0x44");
   }
 
+  buildDashboardQrUrl();
+
   if (!display.initialize()) {
     Serial.println("Falha ao inicializar TFT ST7789");
     displayReady = false;
   } else {
     displayReady = true;
-    ensureCachedQrCode(dashboardQrText, 1, dashboardQrCache);
+    ensureCachedQrCode(dashboardQrText, DASHBOARD_QR_MAX_VERSION, dashboardQrCache);
+    if (!dashboardQrCache.ready) Serial.println("QR da dashboard nao gerado: link demasiado longo.");
     ensureCachedQrCode(WIFI_SETUP_QR_TEXT, 2, setupQrCache);
     display.clearDisplay();
     display.display();

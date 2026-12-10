@@ -1,6 +1,16 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse } from "next/server";
 
+// Login page with ?next=<where the user was going> (e.g. a device QR link).
+function loginRedirectUrl(request) {
+  const url = request.nextUrl.clone();
+  const wanted = `${request.nextUrl.pathname}${request.nextUrl.search}`;
+  url.pathname = "/login";
+  url.search = "";
+  if (wanted && wanted !== "/") url.searchParams.set("next", wanted);
+  return url;
+}
+
 export async function proxy(request) {
   const { pathname } = request.nextUrl;
 
@@ -42,9 +52,7 @@ export async function proxy(request) {
     }
 
     if (!user && !isPublicRoute) {
-      const url = request.nextUrl.clone();
-      url.pathname = "/login";
-      return NextResponse.redirect(url);
+      return NextResponse.redirect(loginRedirectUrl(request));
     }
 
     if (user && pathname === "/login") {
