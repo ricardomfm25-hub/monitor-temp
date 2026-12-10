@@ -1,5 +1,5 @@
 // =====================================================
-// SmartTempSystems - STS Cold V2.13-STAGING TFT + DHT22 + SHT30
+// SmartTempSystems - STS Cold V2.14-STAGING TFT + DHT22 + SHT30
 // ESP32 + DHT22 interior + SHT30 ambiente + ST7789 TFT + RGB Button + Buzzer
 //
 // Features:
@@ -59,7 +59,7 @@
 static_assert(STS_ALLOW_INSECURE_TLS == 0, "Insecure TLS is forbidden for STS staging firmware");
 
 #define DEVICE_ID STS_DEVICE_ID
-#define FIRMWARE_VERSION "V2.13-STAGING"
+#define FIRMWARE_VERSION "V2.14-STAGING"
 // A versao e definida apenas aqui e segue em todas as telemetrias,
 // incluindo leituras recuperadas da fila offline.
 static_assert(sizeof(FIRMWARE_VERSION) > 1, "FIRMWARE_VERSION must not be empty");
@@ -279,6 +279,7 @@ float humCriticalHigh = 65.0;
 
 int sendIntervalS = 60;
 int displayStandbyMin = 3;
+int alarmDelayMin = 5;
 bool buzzerEnabled = true;
 int configVersion = 0;
 bool environmentConfigValid = false;
@@ -340,6 +341,10 @@ const uint32_t TELEMETRY_SEQUENCE_BLOCK_SIZE = 4096UL;
 const int MIN_DISPLAY_STANDBY_MIN = 1;
 const int MAX_DISPLAY_STANDBY_MIN = 10;
 const int DEFAULT_DISPLAY_STANDBY_MIN = 3;
+// Tempo minimo (min) fora do limite critico antes de declarar ALARME.
+const int MIN_ALARM_DELAY_MIN = 0;
+const int MAX_ALARM_DELAY_MIN = 60;
+const int DEFAULT_ALARM_DELAY_MIN = 5;
 const float IMMEDIATE_SEND_TEMP_DELTA_C = 1.0;
 const float IMMEDIATE_SEND_HUM_DELTA = 5.0;
 const unsigned long VALUE_CHANGE_SEND_MIN_INTERVAL_MS = 30000;
@@ -504,6 +509,7 @@ volatile bool alarmActive = false;
 volatile bool alarmAcked = false;
 unsigned long alarmStartedMs = 0;
 uint32_t alarmStartedEpoch = 0;
+unsigned long alarmPendingSinceMs = 0;
 unsigned long alarmEventMs = 0;
 unsigned long alarmAckMs = 0;
 uint32_t alarmAckCount = 0;
@@ -1014,6 +1020,7 @@ void loadLocalConfig() {
   humCriticalHigh = prefs.getFloat("crit_h_high", min(100.0f, humHigh + 5.0f));
   sendIntervalS = prefs.getInt("send_s", sendIntervalS);
   displayStandbyMin = prefs.getInt("standby_m", displayStandbyMin);
+  alarmDelayMin = prefs.getInt("alarm_dly_m", DEFAULT_ALARM_DELAY_MIN);
   buzzerEnabled = prefs.getBool("buzzer_en", buzzerEnabled);
   configVersion = prefs.getInt("cfg_ver", configVersion);
   lastRemoteAckToken = prefs.getString("remote_ack", "");
@@ -1023,6 +1030,9 @@ void loadLocalConfig() {
   if (sendIntervalS > MAX_SEND_INTERVAL_S) sendIntervalS = MAX_SEND_INTERVAL_S;
   if (displayStandbyMin < MIN_DISPLAY_STANDBY_MIN || displayStandbyMin > MAX_DISPLAY_STANDBY_MIN) {
     displayStandbyMin = DEFAULT_DISPLAY_STANDBY_MIN;
+  }
+  if (alarmDelayMin < MIN_ALARM_DELAY_MIN || alarmDelayMin > MAX_ALARM_DELAY_MIN) {
+    alarmDelayMin = DEFAULT_ALARM_DELAY_MIN;
   }
 
   sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
@@ -1044,6 +1054,7 @@ void saveLocalConfig() {
   prefs.putFloat("crit_h_high", humCriticalHigh);
   prefs.putInt("send_s", sendIntervalS);
   prefs.putInt("standby_m", displayStandbyMin);
+  prefs.putInt("alarm_dly_m", alarmDelayMin);
   prefs.putBool("buzzer_en", buzzerEnabled);
   prefs.putInt("cfg_ver", configVersion);
   prefs.putString("remote_ack", lastRemoteAckToken);
@@ -4507,6 +4518,14 @@ bool fetchRemoteConfig() {
       const bool differs = field.reason != nullptr || fabsf(field.next - field.current) > 0.001f;
       if (differs) addRejected(field.key, value, field.reason != nullptr ? field.reason : processGroupReason);
     }
+    const float currentCriticals[] = {tempCriticalLowC, tempCriticalHighC, humCriticalLow, humCriticalHigh};
+    for (uint8_t i = 0; i < 4; i++) {
+      JsonVariantConst value = config[criticalKeys[i]].as<JsonVariantConst>();
+      if (value.isNull()) continue;
+      if (!value.is<float>() || fabsf(value.as<float>() - currentCriticals[i]) > 0.001f) {
+        addRejected(criticalKeys[i], value, processGroupReason);
+      }
+    }
     nextTempLowC = tempLowC;
     nextTempHighC = tempHighC;
     nextHumLow = humLow;
@@ -4538,6 +4557,15 @@ bool fetchRemoteConfig() {
     else if (standbyValue.as<int>() < MIN_DISPLAY_STANDBY_MIN) addRejected("display_standby_min", standbyValue, "below_min");
     else if (standbyValue.as<int>() > MAX_DISPLAY_STANDBY_MIN) addRejected("display_standby_min", standbyValue, "above_max");
     else nextDisplayStandbyMin = standbyValue.as<int>();
+  }
+
+  int nextAlarmDelayMin = alarmDelayMin;
+  JsonVariantConst alarmDelayValue = config["alarm_delay_min"].as<JsonVariantConst>();
+  if (!alarmDelayValue.isNull()) {
+    if (!alarmDelayValue.is<int>()) addRejected("alarm_delay_min", alarmDelayValue, "not_numeric");
+    else if (alarmDelayValue.as<int>() < MIN_ALARM_DELAY_MIN) addRejected("alarm_delay_min", alarmDelayValue, "below_min");
+    else if (alarmDelayValue.as<int>() > MAX_ALARM_DELAY_MIN) addRejected("alarm_delay_min", alarmDelayValue, "above_max");
+    else nextAlarmDelayMin = alarmDelayValue.as<int>();
   }
 
   bool nextBuzzerEnabled = buzzerEnabled;
@@ -4588,6 +4616,7 @@ bool fetchRemoteConfig() {
   const bool configValuesChanged = processConfigChanged ||
     nextSendIntervalS != sendIntervalS ||
     nextDisplayStandbyMin != displayStandbyMin ||
+    nextAlarmDelayMin != alarmDelayMin ||
     nextBuzzerEnabled != buzzerEnabled;
   const bool versionChanged = newVersion != configVersion;
 
@@ -4607,6 +4636,7 @@ bool fetchRemoteConfig() {
     hystHum = nextHystHum;
     sendIntervalS = nextSendIntervalS;
     displayStandbyMin = nextDisplayStandbyMin;
+    alarmDelayMin = nextAlarmDelayMin;
     buzzerEnabled = nextBuzzerEnabled;
 
     sendIntervalMs = (unsigned long)sendIntervalS * 1000UL;
@@ -4619,6 +4649,7 @@ bool fetchRemoteConfig() {
     Serial.println("Nova config aplicada:");
     Serial.print("sendIntervalS: "); Serial.println(sendIntervalS);
     Serial.print("displayStandbyMin: "); Serial.println(displayStandbyMin);
+    Serial.print("alarmDelayMin: "); Serial.println(alarmDelayMin);
     Serial.print("buzzerEnabled: "); Serial.println(buzzerEnabled ? "sim" : "nao");
     Serial.print("configVersion: "); Serial.println(configVersion);
   }
@@ -4657,6 +4688,11 @@ String buildConfigReport(const String &rejectedJson) {
   json += ",\"hum_high\":" + configNumber(humHigh);
   json += ",\"hyst_c\":" + configNumber(hystC);
   json += ",\"hyst_hum\":" + configNumber(hystHum);
+  json += ",\"temp_critical_low_c\":" + configNumber(tempCriticalLowC);
+  json += ",\"temp_critical_high_c\":" + configNumber(tempCriticalHighC);
+  json += ",\"hum_critical_low\":" + configNumber(humCriticalLow);
+  json += ",\"hum_critical_high\":" + configNumber(humCriticalHigh);
+  json += ",\"alarm_delay_min\":" + String(alarmDelayMin);
   json += ",\"send_interval_s\":" + String(sendIntervalS);
   json += ",\"display_standby_min\":" + String(displayStandbyMin);
   json += ",\"buzzer_enabled\":";
@@ -4870,6 +4906,28 @@ void updateAlarmAndState(float temperature, float humidity) {
 
   activeAlertMask = computeAlertMask(temperature, humidity);
   uint8_t nextAlarmMask = computeAlarmMask(temperature, humidity);
+
+  // Um pico curto (porta aberta, degelo) nao dispara o alarme: o valor tem de
+  // ficar fora do limite critico durante alarmDelayMin seguidos. Ate la o
+  // estado e ALERTA. Um alarme ja ativo antes de um reinicio nao volta a esperar.
+  if (!alarmActive && alarmStartedEpoch == 0 && alarmDelayMin > 0) {
+    if (nextAlarmMask == 0) {
+      alarmPendingSinceMs = 0;
+    } else {
+      unsigned long nowMs = millis();
+      if (alarmPendingSinceMs == 0) {
+        alarmPendingSinceMs = nowMs == 0 ? 1 : nowMs;
+        Serial.print("Limite critico ultrapassado; alarme se continuar ");
+        Serial.print(alarmDelayMin);
+        Serial.println(" min.");
+      }
+      if (nowMs - alarmPendingSinceMs < (unsigned long)alarmDelayMin * 60UL * 1000UL) {
+        nextAlarmMask = 0;
+      }
+    }
+  } else {
+    alarmPendingSinceMs = 0;
+  }
   uint8_t newAlarmMask = alarmActive ? (nextAlarmMask & ~activeAlarmMask) : nextAlarmMask;
 
   if (nextAlarmMask != 0) {

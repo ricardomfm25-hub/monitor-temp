@@ -1,5 +1,6 @@
 import { requireDeviceAccess } from "@/lib/core-access";
 import { createClient } from "@/utils/supabase/server";
+import { resolveCriticalLimits } from "@/lib/alarm-limits";
 import {
   evaluateCommunicationHealth,
   getOfflineLimitMs,
@@ -77,14 +78,16 @@ function resolveTelemetryStatus({
     return normalizedIncoming;
   }
 
-  // T/H masks are valid only when the current values breach the persisted
-  // backend limits. This prevents stale firmware limits becoming a second
-  // source of truth for the executive state.
-  if (hasActiveAlarmMask && computedHasBreach) return "alarm";
-
-  if (normalizedIncoming === "alarm" && computedHasBreach) return "alarm";
-  // Firmware ALERT is preventive and may legitimately precede a threshold breach.
-  if (normalizedIncoming === "alert") return "alert";
+  // Same rule as Core: the device is the single source of truth for
+  // normal/alert/alarm (hysteresis and minimum time before alarm).
+  if (
+    normalizedIncoming === "alarm" ||
+    normalizedIncoming === "alert" ||
+    normalizedIncoming === "normal"
+  ) {
+    return normalizedIncoming;
+  }
+  if (hasActiveAlarmMask) return "alarm";
 
   return normalizedComputed;
 }
@@ -102,6 +105,13 @@ function normalizeConfig(config = {}) {
     send_interval_s: parseNumber(config.send_interval_s) ?? 60,
     offline_alert_after_min: parseNumber(config.offline_alert_after_min) ?? 6,
     display_standby_min: parseNumber(config.display_standby_min) ?? 10,
+    ...resolveCriticalLimits({
+      ...config,
+      temp_low_c: parseNumber(config.temp_low_c) ?? 18,
+      temp_high_c: parseNumber(config.temp_high_c) ?? 25,
+      hum_low: parseNumber(config.hum_low) ?? 30,
+      hum_high: parseNumber(config.hum_high) ?? 60,
+    }),
     maintenance: {
       active_until: maintenance.active_until || null,
       started_at: maintenance.started_at || null,
@@ -127,8 +137,8 @@ function getStatus({ online, temperature, humidity, config }) {
   if (temp === null || hum === null) return "sensor_fail";
 
   const tempCritical =
-    temp > config.temp_high_c + 2 || temp < config.temp_low_c - 2;
-  const humCritical = hum > config.hum_high + 5 || hum < config.hum_low - 5;
+    temp > config.temp_critical_high_c || temp < config.temp_critical_low_c;
+  const humCritical = hum > config.hum_critical_high || hum < config.hum_critical_low;
 
   if (tempCritical || humCritical) return "alarm";
 

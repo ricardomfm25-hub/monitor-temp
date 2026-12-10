@@ -14,6 +14,7 @@ import { APP_VERSION_LABEL } from "./version";
 import EnvironmentBadge from "./components/EnvironmentBadge";
 import { isHiddenFromOperationalView } from "./environment";
 import ConfigSyncStatus, { configSyncLabel } from "./components/ConfigSyncStatus";
+import { resolveCriticalLimits } from "@/lib/alarm-limits";
 import {
   BarChart3,
   Bell,
@@ -119,6 +120,12 @@ const I18N = {
     tempMax: "Maximum temperature (°C)",
     humMin: "Minimum humidity (%)",
     humMax: "Maximum humidity (%)",
+    tempAlarmMin: "Alarm below (°C)",
+    tempAlarmMax: "Alarm above (°C)",
+    humAlarmMin: "Alarm below (%)",
+    humAlarmMax: "Alarm above (%)",
+    alarmDelay: "Time outside the alarm limit before alarm (min)",
+    alarmLevelsHint: "Warning: outside the minimum/maximum (screen and dashboard only). Alarm: outside the alarm limits for the set time (buzzer and e-mail).",
     stability: "Stability",
     stabilityHint: "Fine tuning used to avoid repeated alerts close to the limit",
     tempHysteresis: "Temperature hysteresis (C)",
@@ -379,6 +386,12 @@ const I18N = {
     tempMax: "Temperatura máxima (°C)",
     humMin: "Humidade mínima (%)",
     humMax: "Humidade máxima (%)",
+    tempAlarmMin: "Alarme abaixo de (°C)",
+    tempAlarmMax: "Alarme acima de (°C)",
+    humAlarmMin: "Alarme abaixo de (%)",
+    humAlarmMax: "Alarme acima de (%)",
+    alarmDelay: "Tempo fora do limite de alarme antes de alarmar (min)",
+    alarmLevelsHint: "Aviso: fora do mínimo/máximo (só no ecrã e na dashboard). Alarme: fora dos limites de alarme durante o tempo definido (buzzer e e-mail).",
     saveSettings: "Guardar configurações",
     saving: "A guardar...",
     chartsPeriod: "Período de visualização",
@@ -901,6 +914,23 @@ function formatDurationCompact(ms) {
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m ${seconds}s`;
   return `${seconds}s`;
+}
+
+function alarmFormValues(config) {
+  const critical = resolveCriticalLimits({
+    ...config,
+    temp_low_c: parseNumber(config?.temp_low_c) ?? 18,
+    temp_high_c: parseNumber(config?.temp_high_c) ?? 25,
+    hum_low: parseNumber(config?.hum_low) ?? 30,
+    hum_high: parseNumber(config?.hum_high) ?? 60,
+  });
+  return {
+    temp_critical_low_c: toInputValue(critical.temp_critical_low_c),
+    temp_critical_high_c: toInputValue(critical.temp_critical_high_c),
+    hum_critical_low: toInputValue(critical.hum_critical_low),
+    hum_critical_high: toInputValue(critical.hum_critical_high),
+    alarm_delay_min: toInputValue(critical.alarm_delay_min),
+  };
 }
 
 function toInputValue(value) {
@@ -4401,6 +4431,11 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
     hum_high: "",
     hyst_c: "",
     hyst_hum: "",
+    temp_critical_low_c: "",
+    temp_critical_high_c: "",
+    hum_critical_low: "",
+    hum_critical_high: "",
+    alarm_delay_min: "",
     send_interval_s: "",
     offline_alert_after_min: "",
     display_standby_min: "",
@@ -4987,6 +5022,7 @@ const [alertsCollapsed, setAlertsCollapsed] = useState(false);
             hum_high: toInputValue(deviceConfig?.hum_high),
             hyst_c: toInputValue(deviceConfig?.hyst_c),
             hyst_hum: toInputValue(deviceConfig?.hyst_hum),
+            ...alarmFormValues(deviceConfig),
             send_interval_s: toInputValue((parseNumber(deviceConfig?.send_interval_s) ?? 60) / 60),
             offline_alert_after_min: toInputValue(deviceConfig?.offline_alert_after_min ?? 6),
             display_standby_min: toInputValue(deviceConfig?.display_standby_min),
@@ -5617,6 +5653,11 @@ const communicationHealth = useMemo(
     const newTempHigh = parseNumber(clientForm.temp_high_c);
     const newHumLow = parseNumber(clientForm.hum_low);
     const newHumHigh = parseNumber(clientForm.hum_high);
+    const newTempCritLow = parseNumber(clientForm.temp_critical_low_c);
+    const newTempCritHigh = parseNumber(clientForm.temp_critical_high_c);
+    const newHumCritLow = parseNumber(clientForm.hum_critical_low);
+    const newHumCritHigh = parseNumber(clientForm.hum_critical_high);
+    const newAlarmDelay = parseNumber(clientForm.alarm_delay_min);
     const newHyst = canEditTechnicalConfig ? parseNumber(clientForm.hyst_c) : null;
     const newHystHum = canEditTechnicalConfig
       ? parseNumber(clientForm.hyst_hum)
@@ -5636,6 +5677,11 @@ const communicationHealth = useMemo(
       newTempHigh === null ||
       newHumLow === null ||
       newHumHigh === null ||
+      newTempCritLow === null ||
+      newTempCritHigh === null ||
+      newHumCritLow === null ||
+      newHumCritHigh === null ||
+      newAlarmDelay === null ||
       (canEditTechnicalConfig &&
         (newHyst === null ||
           newHystHum === null ||
@@ -5655,6 +5701,23 @@ const communicationHealth = useMemo(
 
     if (newHumLow >= newHumHigh) {
       setClientMessage("A humidade mínima deve ser inferior à máxima.");
+      setSavingClient(false);
+      return;
+    }
+
+    if (
+      newTempCritLow > newTempLow ||
+      newTempCritHigh < newTempHigh ||
+      newHumCritLow > newHumLow ||
+      newHumCritHigh < newHumHigh
+    ) {
+      setClientMessage("Os limites de alarme têm de ficar fora do mínimo e do máximo.");
+      setSavingClient(false);
+      return;
+    }
+
+    if (!Number.isInteger(newAlarmDelay) || newAlarmDelay < 0 || newAlarmDelay > 60) {
+      setClientMessage("O tempo antes do alarme deve ser um número inteiro de 0 a 60 minutos.");
       setSavingClient(false);
       return;
     }
@@ -5695,6 +5758,11 @@ const communicationHealth = useMemo(
       temp_high_c: newTempHigh,
       hum_low: newHumLow,
       hum_high: newHumHigh,
+      temp_critical_low_c: newTempCritLow,
+      temp_critical_high_c: newTempCritHigh,
+      hum_critical_low: newHumCritLow,
+      hum_critical_high: newHumCritHigh,
+      alarm_delay_min: newAlarmDelay,
       buzzer_enabled: clientForm.buzzer_enabled !== false,
     };
     const payload = {};
@@ -5760,6 +5828,7 @@ const communicationHealth = useMemo(
       hum_high: toInputValue(refreshedConfig?.hum_high),
       hyst_c: toInputValue(refreshedConfig?.hyst_c),
       hyst_hum: toInputValue(refreshedConfig?.hyst_hum),
+      ...alarmFormValues(refreshedConfig),
       send_interval_s: toInputValue((parseNumber(refreshedConfig?.send_interval_s) ?? 60) / 60),
       offline_alert_after_min: toInputValue(refreshedConfig?.offline_alert_after_min ?? 6),
       display_standby_min: toInputValue(refreshedConfig?.display_standby_min),
@@ -7392,7 +7461,7 @@ function downloadPdfReport() {
               <div style={styles.settingsSectionIcon}><Gauge size={18} /></div>
               <div>
                 <div style={styles.settingsSectionTitle}>{t("technicalSensors")}</div>
-                <div style={styles.cardHint}>{t("safeWindowHint")}</div>
+                <div style={styles.cardHint}>{t("safeWindowHint")} {t("alarmLevelsHint")}</div>
               </div>
             </div>
             <div
@@ -7418,6 +7487,20 @@ function downloadPdfReport() {
                       <span style={styles.inputUnit}>°C</span>
                     </div>
                   </div>
+                  <div style={styles.field}>
+                    <label style={styles.label}>{t("tempAlarmMin")}</label>
+                    <div style={styles.inputWithUnit}>
+                      <input type="number" step="0.1" value={clientForm.temp_critical_low_c} onChange={(e) => updateClientConfigField("temp_critical_low_c", e.target.value)} style={styles.configInputUnit} disabled={!canEditSelectedDevice} />
+                      <span style={styles.inputUnit}>°C</span>
+                    </div>
+                  </div>
+                  <div style={styles.field}>
+                    <label style={styles.label}>{t("tempAlarmMax")}</label>
+                    <div style={styles.inputWithUnit}>
+                      <input type="number" step="0.1" value={clientForm.temp_critical_high_c} onChange={(e) => updateClientConfigField("temp_critical_high_c", e.target.value)} style={styles.configInputUnit} disabled={!canEditSelectedDevice} />
+                      <span style={styles.inputUnit}>°C</span>
+                    </div>
+                  </div>
                 </div>
               </div>
               <div style={styles.settingsMetricCard}>
@@ -7437,7 +7520,28 @@ function downloadPdfReport() {
                       <span style={styles.inputUnit}>%</span>
                     </div>
                   </div>
+                  <div style={styles.field}>
+                    <label style={styles.label}>{t("humAlarmMin")}</label>
+                    <div style={styles.inputWithUnit}>
+                      <input type="number" step="1" value={clientForm.hum_critical_low} onChange={(e) => updateClientConfigField("hum_critical_low", e.target.value)} style={styles.configInputUnit} disabled={!canEditSelectedDevice} />
+                      <span style={styles.inputUnit}>%</span>
+                    </div>
+                  </div>
+                  <div style={styles.field}>
+                    <label style={styles.label}>{t("humAlarmMax")}</label>
+                    <div style={styles.inputWithUnit}>
+                      <input type="number" step="1" value={clientForm.hum_critical_high} onChange={(e) => updateClientConfigField("hum_critical_high", e.target.value)} style={styles.configInputUnit} disabled={!canEditSelectedDevice} />
+                      <span style={styles.inputUnit}>%</span>
+                    </div>
+                  </div>
                 </div>
+              </div>
+            </div>
+            <div style={{ ...styles.field, marginTop: 14, maxWidth: 360 }}>
+              <label style={styles.label}>{t("alarmDelay")}</label>
+              <div style={styles.inputWithUnit}>
+                <input type="number" step="1" min="0" max="60" value={clientForm.alarm_delay_min} onChange={(e) => updateClientConfigField("alarm_delay_min", e.target.value)} style={styles.configInputUnit} disabled={!canEditSelectedDevice} />
+                <span style={styles.inputUnit}>min</span>
               </div>
             </div>
           </div>

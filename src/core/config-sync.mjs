@@ -10,6 +10,7 @@ export const CONFIG_LIMITS = Object.freeze({
   hyst_hum: [0, 20],
   send_interval_s: [60, 900],
   display_standby_min: [1, 10],
+  alarm_delay_min: [0, 60],
 });
 
 export const DEVICE_CONFIG_FIELDS = Object.freeze([
@@ -19,6 +20,11 @@ export const DEVICE_CONFIG_FIELDS = Object.freeze([
   "hum_high",
   "hyst_c",
   "hyst_hum",
+  "temp_critical_low_c",
+  "temp_critical_high_c",
+  "hum_critical_low",
+  "hum_critical_high",
+  "alarm_delay_min",
   "send_interval_s",
   "display_standby_min",
   "buzzer_enabled",

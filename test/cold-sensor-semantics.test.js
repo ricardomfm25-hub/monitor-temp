@@ -111,3 +111,22 @@ test("legacy payloads retain their original field mapping", () => {
   assert.equal(candidates.find((item) => item.sensorKey === "interior_temperature").value, 23);
   assert.equal(candidates.find((item) => item.sensorKey === "ambient_temperature").value, 5);
 });
+
+test("alarm uses configured critical limits, defaults match firmware", () => {
+  const { resolveCriticalLimits } = require("../src/core/cold-sensor-semantics");
+  assert.deepEqual(resolveCriticalLimits({ temp_low_c: 2, temp_high_c: 8, hum_low: 3, hum_high: 98 }), {
+    temp_critical_low_c: 0,
+    temp_critical_high_c: 10,
+    hum_critical_low: 0,
+    hum_critical_high: 100,
+    alarm_delay_min: 5,
+  });
+  const custom = { ...limits, hum_critical_high: 82, alarm_delay_min: 0 };
+  const status = (humidity) => deriveColdOperationalStatus({
+    snapshot: resolveColdSensorSnapshot(payload({ humidity })),
+    limits: custom,
+  });
+  assert.equal(status(80), "normal");
+  assert.equal(status(81), "alert");
+  assert.equal(status(84), "alarm");
+});

@@ -1,6 +1,7 @@
 "use strict";
 
 const { getSensorSemanticsVersion, numericOrNull } = require("./measurement-contract");
+const { DEFAULT_ALARM_DELAY_MIN, resolveCriticalLimits } = require("./alarm-limits");
 
 function resolveColdSensorSnapshot(payload = {}) {
   const version = getSensorSemanticsVersion(payload);
@@ -49,8 +50,11 @@ function deriveColdOperationalStatus({ snapshot, limits, online = true }) {
   const humLow = Number(limits?.hum_low);
   const humHigh = Number(limits?.hum_high);
 
-  const tempCritical = temperature > tempHigh + 2 || temperature < tempLow - 2;
-  const humCritical = humidity > humHigh + 5 || humidity < humLow - 5;
+  const critical = resolveCriticalLimits(limits);
+  const tempCritical =
+    temperature > critical.temp_critical_high_c || temperature < critical.temp_critical_low_c;
+  const humCritical =
+    humidity > critical.hum_critical_high || humidity < critical.hum_critical_low;
   if (tempCritical || humCritical) return "alarm";
 
   const tempAlert = temperature > tempHigh || temperature < tempLow;
@@ -59,6 +63,8 @@ function deriveColdOperationalStatus({ snapshot, limits, online = true }) {
 }
 
 module.exports = {
+  DEFAULT_ALARM_DELAY_MIN,
+  resolveCriticalLimits,
   resolveColdSensorSnapshot,
   deriveColdOperationalStatus,
 };

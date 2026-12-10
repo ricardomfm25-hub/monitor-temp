@@ -19,6 +19,7 @@ const {
   getSensorSemanticsVersion,
 } = require("./src/core/measurement-contract");
 const {
+  resolveCriticalLimits,
   resolveColdSensorSnapshot,
   deriveColdOperationalStatus,
 } = require("./src/core/cold-sensor-semantics");
@@ -328,10 +329,12 @@ function getReadingAlarmMask(row, cfg) {
   const humidity = toOptionalNumber(row?.humidity);
   let mask = 0;
 
-  if (temperature !== null && temperature >= cfg.temp_high_c) mask |= 0x01;
-  if (temperature !== null && temperature <= cfg.temp_low_c) mask |= 0x02;
-  if (humidity !== null && humidity >= cfg.hum_high) mask |= 0x04;
-  if (humidity !== null && humidity <= cfg.hum_low) mask |= 0x08;
+  // Same rule as the firmware: alarm bits use the critical (alarm) limits.
+  const critical = resolveCriticalLimits(cfg);
+  if (temperature !== null && temperature > critical.temp_critical_high_c) mask |= 0x01;
+  if (temperature !== null && temperature < critical.temp_critical_low_c) mask |= 0x02;
+  if (humidity !== null && humidity > critical.hum_critical_high) mask |= 0x04;
+  if (humidity !== null && humidity < critical.hum_critical_low) mask |= 0x08;
 
   return mask;
 }
@@ -659,6 +662,13 @@ function getDeviceConfig(deviceRow) {
     hum_high: toNumberOrDefault(cfg.hum_high, 60),
     hyst_c: toNumberOrDefault(cfg.hyst_c, 0.5),
     hyst_hum: toNumberOrDefault(cfg.hyst_hum, 2),
+    ...resolveCriticalLimits({
+      ...cfg,
+      temp_low_c: toNumberOrDefault(cfg.temp_low_c, 18),
+      temp_high_c: toNumberOrDefault(cfg.temp_high_c, TEMP_LIMIT),
+      hum_low: toNumberOrDefault(cfg.hum_low, 30),
+      hum_high: toNumberOrDefault(cfg.hum_high, 60),
+    }),
     send_interval_s: toNumberOrDefault(cfg.send_interval_s, 60),
     offline_alert_after_min: toNumberOrDefault(cfg.offline_alert_after_min, 6),
     display_standby_min: toNumberOrDefault(cfg.display_standby_min, 10),
@@ -1391,29 +1401,14 @@ function mergeAlertStateIntoConfig(deviceRow, nextAlertState) {
   };
 }
 
-function getDeviceStatus({
-  online,
-  temperature,
-  humidity,
-  temp_low_c,
-  temp_high_c,
-  hum_low,
-  hum_high,
-}) {
+// Fallback only: the status reported by the device wins (resolveTelemetryStatus).
+function getDeviceStatus({ online, temperature, humidity, ...limits }) {
   if (!online) return "offline";
-
-  const tempCritical =
-    temperature > temp_high_c + 2 || temperature < temp_low_c - 2;
-  const humCritical = humidity > hum_high + 5 || humidity < hum_low - 5;
-
-  if (tempCritical || humCritical) return "alarm";
-
-  const tempAlert = temperature > temp_high_c || temperature < temp_low_c;
-  const humAlert = humidity > hum_high || humidity < hum_low;
-
-  if (tempAlert || humAlert) return "alert";
-
-  return "normal";
+  return deriveColdOperationalStatus({
+    snapshot: { primary: { temperature, humidity, ok: null } },
+    limits,
+    online: true,
+  });
 }
 
 function getOfflineThresholdMs(sendIntervalS, offlineAlertAfterMin) {
@@ -1440,23 +1435,35 @@ function formatFirmwareVersion(value) {
     : `V${match[0]}`;
 }
 
-function getTemperatureAlertDirection(temperature, cfg) {
+// Alarm (not warning) direction. When the device reports alarm_mask it is
+// authoritative: the firmware already applied hysteresis and the minimum
+// time before alarm. Without a mask, the critical limits are compared.
+function maskBits(alarmMask) {
+  const mask = toOptionalNumber(alarmMask);
+  return mask === null ? null : mask;
+}
+
+function getTemperatureAlertDirection(temperature, cfg, alarmMask = null) {
   if (temperature === null) return { breached: false, side: "unknown", label: "sem dados", limit: null };
-  if (temperature > cfg.temp_high_c) {
+  const critical = resolveCriticalLimits(cfg);
+  const mask = maskBits(alarmMask);
+  const high = mask === null ? temperature > critical.temp_critical_high_c : Boolean(mask & 0x01);
+  const low = mask === null ? temperature < critical.temp_critical_low_c : Boolean(mask & 0x02);
+  if (high) {
     return {
       breached: true,
       side: "high",
-      limit: cfg.temp_high_c,
-      label: "acima do limite",
+      limit: critical.temp_critical_high_c,
+      label: "acima do limite de alarme",
     };
   }
 
-  if (temperature < cfg.temp_low_c) {
+  if (low) {
     return {
       breached: true,
       side: "low",
-      limit: cfg.temp_low_c,
-      label: "abaixo do limite",
+      limit: critical.temp_critical_low_c,
+      label: "abaixo do limite de alarme",
     };
   }
 
@@ -1468,23 +1475,27 @@ function getTemperatureAlertDirection(temperature, cfg) {
   };
 }
 
-function getHumidityAlertDirection(humidity, cfg) {
+function getHumidityAlertDirection(humidity, cfg, alarmMask = null) {
   if (humidity === null) return { breached: false, side: "unknown", label: "sem dados", limit: null };
-  if (humidity > cfg.hum_high) {
+  const critical = resolveCriticalLimits(cfg);
+  const mask = maskBits(alarmMask);
+  const high = mask === null ? humidity > critical.hum_critical_high : Boolean(mask & 0x04);
+  const low = mask === null ? humidity < critical.hum_critical_low : Boolean(mask & 0x08);
+  if (high) {
     return {
       breached: true,
       side: "high",
-      limit: cfg.hum_high,
-      label: "acima do limite",
+      limit: critical.hum_critical_high,
+      label: "acima do limite de alarme",
     };
   }
 
-  if (humidity < cfg.hum_low) {
+  if (low) {
     return {
       breached: true,
       side: "low",
-      limit: cfg.hum_low,
-      label: "abaixo do limite",
+      limit: critical.hum_critical_low,
+      label: "abaixo do limite de alarme",
     };
   }
 
@@ -1574,14 +1585,17 @@ function resolveTelemetryStatus({
     return normalizedIncoming;
   }
 
-  // alarm_mask only contains T/H threshold bits. The backend configuration is
-  // authoritative, so a mask calculated with stale firmware limits cannot
-  // override a normal current measurement.
-  if (hasActiveAlarmMask && computedHasBreach) return "alarm";
-
-  if (normalizedIncoming === "alarm" && computedHasBreach) return "alarm";
-  // Firmware ALERT is preventive and may legitimately precede a threshold breach.
-  if (normalizedIncoming === "alert") return "alert";
+  // The device is the single source of truth for normal/alert/alarm: it
+  // applies hysteresis and the minimum time before alarm. Whether its limits
+  // match the dashboard is shown separately (config sync status).
+  if (
+    normalizedIncoming === "alarm" ||
+    normalizedIncoming === "alert" ||
+    normalizedIncoming === "normal"
+  ) {
+    return normalizedIncoming;
+  }
+  if (hasActiveAlarmMask) return "alarm";
 
   return normalizedComputed;
 }
@@ -2891,7 +2905,7 @@ async function sendTemperatureTriggeredEmail({
 }) {
   const deviceName = device?.name || device?.device_id;
   const location = device?.location || "Localização por definir";
-  const subject = `[STS] Temperatura fora do limite — ${deviceName}`;
+  const subject = `[STS] Alarme de temperatura — ${deviceName}`;
   const recipients = await getDeviceAlertRecipients(
     device.device_id,
     "temperature"
@@ -2901,7 +2915,7 @@ async function sendTemperatureTriggeredEmail({
     to: recipients,
     subject,
     htmlContent: buildEmailShell({
-      heading: "Alerta de temperatura",
+      heading: "Alarme de temperatura",
       intro: `Foi detetada uma temperatura ${direction.label} no dispositivo ${deviceName}.`,
       blocks: [
         { label: "Dispositivo", value: deviceName },
@@ -2923,7 +2937,7 @@ async function sendTemperatureTriggeredEmail({
           )} °C`,
         },
         {
-          label: "Limite ultrapassado",
+          label: "Limite de alarme ultrapassado",
           value: `${formatNumber(direction.limit, 1)} °C`,
         },
         { label: "Hora", value: formatDateTimePt(new Date(), true) },
@@ -2986,7 +3000,7 @@ async function sendHumidityTriggeredEmail({
 }) {
   const deviceName = device?.name || device?.device_id;
   const location = device?.location || "Localização por definir";
-  const subject = `[STS] Humidade fora do limite — ${deviceName}`;
+  const subject = `[STS] Alarme de humidade — ${deviceName}`;
   const recipients = await getDeviceAlertRecipients(
     device.device_id,
     "humidity"
@@ -2996,7 +3010,7 @@ async function sendHumidityTriggeredEmail({
     to: recipients,
     subject,
     htmlContent: buildEmailShell({
-      heading: "Alerta de humidade",
+      heading: "Alarme de humidade",
       intro: `Foi detetada uma humidade ${direction.label} no dispositivo ${deviceName}.`,
       blocks: [
         { label: "Dispositivo", value: deviceName },
@@ -3018,7 +3032,7 @@ async function sendHumidityTriggeredEmail({
           )} %`,
         },
         {
-          label: "Limite ultrapassado",
+          label: "Limite de alarme ultrapassado",
           value: `${formatNumber(direction.limit, 0)} %`,
         },
         { label: "Hora", value: formatDateTimePt(new Date(), true) },
@@ -3168,7 +3182,7 @@ async function sendAckConfirmedEmail({
 }) {
   const deviceName = device?.name || device?.device_id;
   const location = device?.location || "LocalizaÃ§Ã£o por definir";
-  const subject = `[STS] ACK confirmado â€” ${deviceName}`;
+  const subject = `[STS] Alarme reconhecido — ${deviceName}`;
   const recipients = await getDeviceAlertRecipients(device.device_id, "general");
 
   return sendEmail({
@@ -3278,6 +3292,7 @@ async function processTriggeredAndResolvedAlerts({
   numericTemperature,
   numericHumidity,
   cfg,
+  alarmMask = null,
 }) {
   const alertState = cfg.alert_state;
   const processNotification = notificationDecision({
@@ -3288,8 +3303,8 @@ async function processTriggeredAndResolvedAlerts({
   });
   const suppressProcessNotification = processNotification.suppress;
 
-  const tempInfo = getTemperatureAlertDirection(numericTemperature, cfg);
-  const humInfo = getHumidityAlertDirection(numericHumidity, cfg);
+  const tempInfo = getTemperatureAlertDirection(numericTemperature, cfg, alarmMask);
+  const humInfo = getHumidityAlertDirection(numericHumidity, cfg, alarmMask);
 
   let nextAlertState = {
     ...alertState,
@@ -3307,7 +3322,7 @@ async function processTriggeredAndResolvedAlerts({
       device_id: deviceRow.device_id,
       type: "temperature",
       event: "triggered",
-      title: "Temperatura fora do limite",
+      title: "Alarme de temperatura",
       message: `Temperatura ${tempInfo.label}. Valor atual: ${formatNumber(
         numericTemperature,
         1
@@ -3390,7 +3405,7 @@ async function processTriggeredAndResolvedAlerts({
       device_id: deviceRow.device_id,
       type: "humidity",
       event: "triggered",
-      title: "Humidade fora do limite",
+      title: "Alarme de humidade",
       message: `Humidade ${humInfo.label}. Valor atual: ${formatNumber(
         numericHumidity,
         0
@@ -4392,6 +4407,7 @@ app.post("/api/temperature", async (req, res) => {
           numericTemperature,
           numericHumidity,
           cfg: refreshedCfg,
+          alarmMask: readingPayload.alarm_mask,
         });
 
     if (isHistoricalBackfill && refreshedCfg.alert_state.offline_active) {
@@ -4547,13 +4563,10 @@ app.get("/api/dashboard/device/:id", async (req, res) => {
     const computedStatus =
       temperature !== null && humidity !== null
         ? getDeviceStatus({
+            ...cfg,
             online,
             temperature: Number(temperature),
             humidity: Number(humidity),
-            temp_low_c,
-            temp_high_c,
-            hum_low,
-            hum_high,
           })
         : online
         ? "normal"

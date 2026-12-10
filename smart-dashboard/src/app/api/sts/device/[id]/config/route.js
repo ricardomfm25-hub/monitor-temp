@@ -2,6 +2,7 @@ import { updateDeviceSafely } from "@/lib/core-write";
 import { requireDeviceAccess } from "@/lib/core-access";
 import { CONFIG_LIMITS, deriveConfigSyncStatus } from "@/lib/config-sync";
 import { createClient } from "@/utils/supabase/server";
+import { resolveCriticalLimits } from "@/lib/alarm-limits";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -13,6 +14,11 @@ const NUMERIC_FIELDS = [
   "hum_high",
   "hyst_c",
   "hyst_hum",
+  "temp_critical_low_c",
+  "temp_critical_high_c",
+  "hum_critical_low",
+  "hum_critical_high",
+  "alarm_delay_min",
   "send_interval_s",
   "offline_alert_after_min",
   "display_standby_min",
@@ -40,12 +46,16 @@ function parseNumber(value) {
 }
 
 function normalizeConfig(config = {}) {
-  return {
-    ...config,
+  const limits = {
     temp_low_c: parseNumber(config.temp_low_c) ?? 18,
     temp_high_c: parseNumber(config.temp_high_c) ?? 25,
     hum_low: parseNumber(config.hum_low) ?? 30,
     hum_high: parseNumber(config.hum_high) ?? 60,
+  };
+  return {
+    ...config,
+    ...limits,
+    ...resolveCriticalLimits({ ...config, ...limits }),
     hyst_c: parseNumber(config.hyst_c) ?? 0.5,
     hyst_hum: parseNumber(config.hyst_hum) ?? 2,
     client_can_edit_technical: Boolean(config.client_can_edit_technical),
@@ -102,6 +112,33 @@ function validateConfig(config) {
   }
   if (config.hum_low < config.hum_high && !(2 * config.hyst_hum < config.hum_high - config.hum_low)) {
     errors.push("A histerese de humidade tem de ser menor que metade do intervalo entre mínimo e máximo.");
+  }
+  // Alarm limits sit outside the warning range (firmware rejects otherwise).
+  if (
+    !(config.temp_critical_low_c <= config.temp_low_c) ||
+    !(config.temp_critical_high_c >= config.temp_high_c)
+  ) {
+    errors.push("Os limites de alarme de temperatura têm de ficar fora dos limites de aviso.");
+  }
+  if (
+    !(config.hum_critical_low <= config.hum_low) ||
+    !(config.hum_critical_high >= config.hum_high)
+  ) {
+    errors.push("Os limites de alarme de humidade têm de ficar fora dos limites de aviso.");
+  }
+  if ([config.temp_critical_low_c, config.temp_critical_high_c].some((v) => v < tempMin || v > tempMax)) {
+    errors.push(`Os limites de alarme de temperatura devem estar entre ${tempMin} e ${tempMax} °C.`);
+  }
+  if ([config.hum_critical_low, config.hum_critical_high].some((v) => v < humMin || v > humMax)) {
+    errors.push(`Os limites de alarme de humidade devem estar entre ${humMin} e ${humMax} %.`);
+  }
+  const [delayMin, delayMax] = CONFIG_LIMITS.alarm_delay_min;
+  if (
+    !Number.isInteger(config.alarm_delay_min) ||
+    config.alarm_delay_min < delayMin ||
+    config.alarm_delay_min > delayMax
+  ) {
+    errors.push(`O tempo antes do alarme deve ser um número inteiro de ${delayMin} a ${delayMax} minutos.`);
   }
   if (config.hyst_c > CONFIG_LIMITS.hyst_c[1] || config.hyst_hum > CONFIG_LIMITS.hyst_hum[1]) {
     errors.push(
