@@ -44,9 +44,7 @@ export async function proxy(request) {
 
     if (error) {
       if (!isPublicRoute) {
-        const url = request.nextUrl.clone();
-        url.pathname = "/login";
-        return NextResponse.redirect(url);
+        return NextResponse.redirect(loginRedirectUrl(request));
       }
       return response;
     }
@@ -64,9 +62,7 @@ export async function proxy(request) {
     return response;
   } catch (e) {
     if (!isPublicRoute) {
-      const url = request.nextUrl.clone();
-      url.pathname = "/login";
-      return NextResponse.redirect(url);
+      return NextResponse.redirect(loginRedirectUrl(request));
     }
 
     return response;
