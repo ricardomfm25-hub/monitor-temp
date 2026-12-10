@@ -1,5 +1,5 @@
 // =====================================================
-// SmartTempSystems - STS Cold V2.14-STAGING TFT + DHT22 + SHT30
+// SmartTempSystems - STS Cold V2.15-STAGING TFT + DHT22 + SHT30
 // ESP32 + DHT22 interior + SHT30 ambiente + ST7789 TFT + RGB Button + Buzzer
 //
 // Features:
@@ -59,7 +59,7 @@
 static_assert(STS_ALLOW_INSECURE_TLS == 0, "Insecure TLS is forbidden for STS staging firmware");
 
 #define DEVICE_ID STS_DEVICE_ID
-#define FIRMWARE_VERSION "V2.14-STAGING"
+#define FIRMWARE_VERSION "V2.15-STAGING"
 // A versao e definida apenas aqui e segue em todas as telemetrias,
 // incluindo leituras recuperadas da fila offline.
 static_assert(sizeof(FIRMWARE_VERSION) > 1, "FIRMWARE_VERSION must not be empty");
@@ -223,6 +223,8 @@ const uint32_t SHT30_I2C_FREQUENCY_HZ = 100000;
 #define BUTTON_RGB_R_PIN 18
 #define BUTTON_RGB_G_PIN 17
 #define BUTTON_RGB_B_PIN 16
+// Proporcao verde/vermelho do amarelo de aviso (afinar na bancada).
+#define ALERT_YELLOW_GREEN_PCT 30UL
 
 const uint16_t BUZZER_FIRST_FREQUENCY_HZ = 1500;
 const uint16_t BUZZER_SECOND_FREQUENCY_HZ = 1750;
@@ -4796,11 +4798,13 @@ void updateLedPatterns() {
     case SysState::ALERT: {
       const unsigned long PERIOD = 5000;
       const unsigned long GLOW_MS = 2800;
-      const uint8_t BASE_DUTY = 16;
+      const uint8_t BASE_DUTY = 40;
       unsigned long t = (now - patternT0) % PERIOD;
-      uint8_t duty = (uint8_t)(BASE_DUTY + smoothGlowDuty(t, GLOW_MS, 72));
-      // Amarelo preventivo: mais verde do que o laranja de falha da API.
-      rgbButtonWrite(duty, (uint8_t)((duty * 72UL) / 100UL), 0);
+      uint8_t duty = (uint8_t)(BASE_DUTY + smoothGlowDuty(t, GLOW_MS, 150));
+      // Amarelo de aviso. O LED verde do botao e muito mais forte do que o
+      // vermelho, por isso o verde vai a ALERT_YELLOW_GREEN_PCT do vermelho
+      // (com 72 % o botao parecia verde com manchas vermelhas).
+      rgbButtonWrite(duty, (uint8_t)((duty * ALERT_YELLOW_GREEN_PCT) / 100UL), 0);
       break;
     }
 
