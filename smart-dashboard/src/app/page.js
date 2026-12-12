@@ -12,6 +12,7 @@ import { createClient } from "../utils/supabase/client";
 import { FirmwareVersionBadge } from "./components/FirmwareVersionBadge";
 import { APP_VERSION_LABEL } from "./version";
 import EnvironmentBadge from "./components/EnvironmentBadge";
+import ProductSwitcher from "./components/ProductSwitcher";
 import { isHiddenFromOperationalView } from "./environment";
 import ConfigSyncStatus, { configSyncLabel } from "./components/ConfigSyncStatus";
 import { resolveCriticalLimits } from "@/lib/alarm-limits";
@@ -6172,7 +6173,7 @@ function downloadPdfReport() {
 
             <div style={styles.entryHeaderMain}>
               <div style={{ ...styles.deviceHeaderKicker, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                {STS_PRODUCT.product}
+                <ProductSwitcher current="cold" label={STS_PRODUCT.product} />
                 <EnvironmentBadge />
               </div>
               <h1 style={styles.entryHeaderTitle}>{t("chooseTitle")}</h1>
@@ -6257,7 +6258,7 @@ function downloadPdfReport() {
           <div style={{ ...styles.deviceHeaderMain, ...(isMobile ? styles.deviceHeaderMainMobile : {}) }}>
             <div>
               <div style={{ ...styles.deviceHeaderKicker, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                {STS_PRODUCT.product}
+                <ProductSwitcher current="cold" label={STS_PRODUCT.product} />
                 <EnvironmentBadge />
               </div>
               <div style={styles.headerBreadcrumb}>
