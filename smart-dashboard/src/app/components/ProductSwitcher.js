@@ -28,13 +28,22 @@ export default function ProductSwitcher({ current = "cold", label = "STS Cold" }
           cursor: "pointer",
           display: "inline-flex",
           alignItems: "center",
-          gap: 6,
+          gap: 8,
           minHeight: 32,
-          padding: "2px 6px",
-          margin: "-2px -6px",
-          borderRadius: 8,
+          padding: "4px 12px",
+          borderRadius: 999,
+          border: "1px solid rgba(94, 234, 212, 0.45)",
+          background: "rgba(94, 234, 212, 0.10)",
+          color: "#5eead4",
+          userSelect: "none",
         }}
       >
+        <span aria-hidden="true" style={{ display: "inline-grid", gridTemplateColumns: "repeat(2, 5px)", gap: 2 }}>
+          <span style={{ width: 5, height: 5, borderRadius: 1, background: "currentColor" }} />
+          <span style={{ width: 5, height: 5, borderRadius: 1, background: "currentColor" }} />
+          <span style={{ width: 5, height: 5, borderRadius: 1, background: "currentColor" }} />
+          <span style={{ width: 5, height: 5, borderRadius: 1, background: "currentColor" }} />
+        </span>
         {label}
         <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.8 }}>▾</span>
       </summary>
@@ -43,7 +52,7 @@ export default function ProductSwitcher({ current = "cold", label = "STS Cold" }
           position: "absolute",
           zIndex: 50,
           top: "calc(100% + 8px)",
-          left: -6,
+          left: 0,
           minWidth: 260,
           margin: 0,
           padding: 6,
