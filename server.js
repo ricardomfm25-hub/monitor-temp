@@ -75,7 +75,9 @@ const COOLDOWN_MIN = parseInt(process.env.ALERT_COOLDOWN_MIN || "30", 10);
 const BREVO_API_KEY = process.env.BREVO_API_KEY;
 const ALERT_FROM_EMAIL = process.env.ALERT_FROM_EMAIL;
 const ALERT_TO_EMAIL = process.env.ALERT_TO_EMAIL;
-const APP_URL = process.env.FRONTEND_URL || "https://app.ar3dparts.com";
+const APP_URL = process.env.FRONTEND_URL || "https://live.stsapp.pt";
+const REPLY_TO_EMAIL = process.env.REPLY_TO_EMAIL || "";
+const ALERT_FROM_NAME = process.env.ALERT_FROM_NAME || "STS - Smart Temp Systems";
 
 const OFFLINE_ALERT_SECONDS = parseInt(
   process.env.OFFLINE_ALERT_SECONDS || "180",
@@ -94,7 +96,11 @@ const READING_MIN_INTERVAL_FACTOR = clamp(
 const FRONTEND_ORIGINS = [
   "http://localhost:3000",
   "http://127.0.0.1:3000",
-  "https://app.ar3dparts.com",
+  "https://live.stsapp.pt",
+  "https://dashboard.stsapp.pt",
+  "https://staging.stsapp.pt",
+  "https://sts-cold-staging.vercel.app",
+  "https://app.ar3dparts.com", // TEMPORARIO: remover na limpeza (F1-21)
   process.env.DASHBOARD_URL,
   process.env.FRONTEND_URL,
   process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
@@ -2639,11 +2645,15 @@ async function sendEmail({ to, subject, htmlContent, attachment = [] }) {
 
   try {
     const emailPayload = {
-      sender: { email: ALERT_FROM_EMAIL, name: "SmartTempSystems" },
+      sender: { email: ALERT_FROM_EMAIL, name: ALERT_FROM_NAME },
       to: normalizedTo,
       subject,
       htmlContent,
     };
+
+    if (REPLY_TO_EMAIL) {
+      emailPayload.replyTo = { email: REPLY_TO_EMAIL, name: ALERT_FROM_NAME };
+    }
 
     if (Array.isArray(attachment) && attachment.length > 0) {
       emailPayload.attachment = attachment;
@@ -2886,7 +2896,7 @@ function buildEmailShell({ heading, intro, blocks, footer, actionUrl = APP_URL }
           }
           <p style="margin:22px 0 0 0;color:#64748b;font-size:13px;line-height:1.6;">
             ${escapeHtml(
-              footer || "Enviado automaticamente pelo SmartTempSystems."
+              footer || "Enviado automaticamente pelo Smart Temp Systems."
             )}
           </p>
         </div>
@@ -3181,7 +3191,7 @@ async function sendAckConfirmedEmail({
   alarmAckTime = null,
 }) {
   const deviceName = device?.name || device?.device_id;
-  const location = device?.location || "LocalizaÃ§Ã£o por definir";
+  const location = device?.location || "Localização por definir";
   const subject = `[STS] Alarme reconhecido — ${deviceName}`;
   const recipients = await getDeviceAlertRecipients(device.device_id, "general");
 
@@ -3194,7 +3204,7 @@ async function sendAckConfirmedEmail({
       blocks: [
         { label: "Dispositivo", value: deviceName },
         { label: "Device ID", value: device.device_id },
-        { label: "LocalizaÃ§Ã£o", value: location },
+        { label: "Localização", value: location },
         {
           label: "Hora do ACK",
           value: alarmAckTime || "Reportada pelo dispositivo",
@@ -3203,7 +3213,7 @@ async function sendAckConfirmedEmail({
           label: "Temperatura atual",
           value:
             temperature !== null && temperature !== undefined
-              ? `${formatNumber(temperature, 1)} Â°C`
+              ? `${formatNumber(temperature, 1)} °C`
               : "-",
         },
         {
@@ -3216,7 +3226,7 @@ async function sendAckConfirmedEmail({
         { label: "Recebido no backend", value: formatDateTimePt(new Date(), true) },
       ],
       footer:
-        "ACK significa que o alerta foi reconhecido no dispositivo. A condiÃ§Ã£o deve continuar a ser acompanhada atÃ© normalizar.",
+        "ACK significa que o alerta foi reconhecido no dispositivo. A condição deve continuar a ser acompanhada até normalizar.",
     }),
   });
 }
@@ -3834,10 +3844,7 @@ app.post("/api/device/heartbeat", async (req, res) => {
     }
 
     if (heartbeatError) {
-      return res.status(500).json({
-        error: "Erro ao atualizar heartbeat",
-        detail: heartbeatError.message || null,
-      });
+      return res.status(500).json({ error: "Erro ao atualizar heartbeat" });
     }
 
     const { data: heartbeatDeviceRow } = await supabase
@@ -4161,7 +4168,7 @@ app.post("/api/temperature", async (req, res) => {
     }
 
     if (latestReadingForRateError) {
-      console.error("Erro ao validar cadÃªncia de leituras:", latestReadingForRateError);
+      console.error("Erro ao validar cadência de leituras:", latestReadingForRateError);
       return res.status(500).json({ error: "Erro ao validar leitura" });
     }
 
@@ -4348,11 +4355,7 @@ app.post("/api/temperature", async (req, res) => {
 
     if (deviceUpdateError) {
       console.error("Erro ao atualizar device apos fallbacks:", deviceUpdateError);
-      return res.status(500).json({
-        error: "Erro ao atualizar dispositivo",
-        detail: deviceUpdateError.message || null,
-        code: deviceUpdateError.code || null,
-      });
+      return res.status(500).json({ error: "Erro ao atualizar dispositivo" });
     }
 
     failureStage = "reler_dispositivo";
@@ -5020,7 +5023,7 @@ app.get(["/api/device/:id/report", "/api/dashboard/device/:id/report"], async (r
       margin: 42,
       info: {
         Title: `Relatório ${sanitizeDeviceName(deviceRow?.name, deviceId)}`,
-        Author: "SmartTempSystems",
+        Author: "Smart Temp Systems",
         Subject: "Resumo de leituras",
       },
     });
@@ -5087,7 +5090,7 @@ app.get(["/api/device/:id/report", "/api/dashboard/device/:id/report"], async (r
       .fillColor("#0f172a")
       .fontSize(22)
       .font("Helvetica-Bold")
-      .text("SmartTempSystems", 42, 42);
+      .text("Smart Temp Systems", 42, 42);
 
     doc
       .fillColor("#0f766e")
@@ -5253,7 +5256,7 @@ app.get(["/api/device/:id/report", "/api/dashboard/device/:id/report"], async (r
         .font("Helvetica")
         .fontSize(9)
         .text(
-          "Documento gerado automaticamente pela plataforma SmartTempSystems.",
+          "Documento gerado automaticamente pela plataforma Smart Temp Systems.",
           42,
           785,
           {
@@ -5420,7 +5423,8 @@ app.post("/api/device/:id/config", async (req, res) => {
       .maybeSingle();
 
     if (fetchError) {
-      return res.status(500).json({ error: fetchError.message });
+      console.error("Erro ao ler dispositivo (config POST):", fetchError);
+      return res.status(500).json({ error: "Erro ao ler dispositivo" });
     }
 
     if (!deviceRow) {
@@ -5473,7 +5477,8 @@ app.post("/api/device/:id/config", async (req, res) => {
     const error = null;
 
     if (error) {
-      return res.status(500).json({ error: error.message });
+      console.error("Erro ao atualizar configuracao:", error);
+      return res.status(500).json({ error: "Erro ao atualizar configuração" });
     }
 
     res.json({
@@ -5581,7 +5586,8 @@ app.get("/api/device/:id/config", async (req, res) => {
       .maybeSingle();
 
     if (error) {
-      return res.status(500).json({ error: error.message });
+      console.error("Erro ao ler configuracao do dispositivo:", error);
+      return res.status(500).json({ error: "Erro ao obter configuração" });
     }
 
     if (!data) {

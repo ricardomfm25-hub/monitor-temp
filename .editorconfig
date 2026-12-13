@@ -1,0 +1,9 @@
+# Todos os ficheiros em UTF-8 (sem BOM) e fim de linha LF.
+# Origem do texto corrompido (Ã§, â€”): ficheiro lido/gravado como ANSI (Windows-1252) em vez de UTF-8.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = false
